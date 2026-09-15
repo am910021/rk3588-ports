@@ -670,8 +670,15 @@ configure_target()
 	    ntpd_enable=YES ntpd_sync_on_start=YES powerd_enable=YES
 	boot_target=$(uboot_target "${target_disk}") ||
 	    die "cannot map ${target_disk} to a U-Boot target"
-	"${BSDINSTALL_CHROOT}/usr/local/sbin/rk3588-uboot-tools" \
-	    -e "${BSDINSTALL_CHROOT}/boot/efi" set \
+	uboot_tools=${BSDINSTALL_CHROOT}/usr/local/sbin/rk3588-uboot-tools
+	uboot_entry=${BSDINSTALL_CHROOT}/usr/local/share/rk3588-uboot-tools/uboot-boot-entry.conf
+	[ -x "${uboot_tools}" ] ||
+	    die "installed system is missing rk3588-uboot-tools"
+	[ -f "${uboot_entry}" ] ||
+	    die "installed system is missing the FreeBSD boot entry"
+	"${uboot_tools}" -e "${BSDINSTALL_CHROOT}/boot/efi" \
+	    entry install "${uboot_entry}"
+	"${uboot_tools}" -e "${BSDINSTALL_CHROOT}/boot/efi" set \
 	    freebsd_default_boot="${boot_target}"
 }
 

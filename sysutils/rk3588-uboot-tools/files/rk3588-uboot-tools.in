@@ -8,6 +8,8 @@
 set -eu
 
 ESP=/boot/efi
+ENTRY_NAME=uboot-boot-entry.conf
+ENTRY_TEMPLATE=${RK3588_ENTRY_TEMPLATE:-%%DATADIR%%/uboot-boot-entry.conf}
 REQUEST_NAME=uboot-env.request
 IMAGE_NAME=firmware-update.bin
 SPI_REQUEST_NAME=uboot-spi-update.request
@@ -28,6 +30,8 @@ help()
 	    "       ${0##*/} [-e esp-mount] clear" \
 	    "       ${0##*/} [-e esp-mount] set name=value [...]" \
 	    "       ${0##*/} [-e esp-mount] watchdog off|on 60" \
+	    "       ${0##*/} [-e esp-mount] entry show" \
+	    "       ${0##*/} [-e esp-mount] entry install [entry-file]" \
 	    "       ${0##*/} [-e esp-mount] upgrade firmware-update.bin" \
 	    "       ${0##*/} [-e esp-mount] upgrade verify firmware-update.bin" \
 	    "       ${0##*/} [-e esp-mount] upgrade show|clear" \
@@ -44,6 +48,7 @@ help()
 	    "show now   Show the target selected for this boot." \
 	    "show next  Show the pending one-shot request (default for bare show)." \
 	    "show watchdog  Show the watchdog state used for this boot." \
+	    "entry     Validate, show or atomically install a boot entry." \
 	    "upgrade  Verify and stage a compatible one-shot firmware update."
 }
 
@@ -99,6 +104,121 @@ valid_title()
 	[ -n "$1" ] && [ "${#1}" -le 80 ] &&
 	    case "$1" in *"${newline}"*) false ;; *) true ;; esac &&
 	    printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[[:print:]]+$'
+}
+
+valid_entry_name()
+{
+	[ -n "$1" ] && [ "${#1}" -le 32 ] &&
+	    case "$1" in *'='*) false ;; *) valid_title "$1" ;; esac
+}
+
+valid_entry_path()
+{
+	case "$1" in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	case "$1" in
+	*[!A-Za-z0-9_./:+-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 127 ]
+}
+
+valid_entry_partition()
+{
+	[ "$1" = self ] && return 0
+	is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 128 ]
+}
+
+read_entry()
+{
+	entry_file=$1
+	[ -f "${entry_file}" ] || return 1
+	entry_size=$(wc -c < "${entry_file}") || return 1
+	[ "${entry_size}" -gt 0 ] && [ "${entry_size}" -le 1024 ] || return 1
+
+	ENTRY_FORMAT=
+	ENTRY_MENU_NAME=
+	ENTRY_TYPE=
+	ENTRY_PATH=
+	ENTRY_PARTITION=self
+	have_entry_format=0
+	have_entry_name=0
+	have_entry_type=0
+	have_entry_path=0
+	have_entry_partition=0
+	entry_cr=$(printf '\r')
+	while IFS= read -r entry_line || [ -n "${entry_line}" ]; do
+		entry_line=${entry_line%"${entry_cr}"}
+		case "${entry_line}" in
+		''|'#'*) continue ;;
+		*=*) entry_key=${entry_line%%=*}; entry_value=${entry_line#*=} ;;
+		*) return 1 ;;
+		esac
+		[ -n "${entry_value}" ] || return 1
+		case "${entry_key}" in
+		format)
+			[ "${have_entry_format}" -eq 0 ] || return 1
+			have_entry_format=1
+			ENTRY_FORMAT=${entry_value}
+			;;
+		name)
+			[ "${have_entry_name}" -eq 0 ] || return 1
+			have_entry_name=1
+			ENTRY_MENU_NAME=${entry_value}
+			;;
+		type)
+			[ "${have_entry_type}" -eq 0 ] || return 1
+			have_entry_type=1
+			ENTRY_TYPE=${entry_value}
+			;;
+		path)
+			[ "${have_entry_path}" -eq 0 ] || return 1
+			have_entry_path=1
+			ENTRY_PATH=${entry_value}
+			;;
+		partition)
+			[ "${have_entry_partition}" -eq 0 ] || return 1
+			have_entry_partition=1
+			ENTRY_PARTITION=${entry_value}
+			;;
+		*) return 1 ;;
+		esac
+	done < "${entry_file}"
+
+	[ "${have_entry_format}" -eq 1 ] && [ "${ENTRY_FORMAT}" = 1 ] &&
+	    [ "${have_entry_name}" -eq 1 ] && valid_entry_name "${ENTRY_MENU_NAME}" &&
+	    [ "${have_entry_type}" -eq 1 ] &&
+	    case "${ENTRY_TYPE}" in efi|extlinux) true ;; *) false ;; esac &&
+	    [ "${have_entry_path}" -eq 1 ] && valid_entry_path "${ENTRY_PATH}" &&
+	    valid_entry_partition "${ENTRY_PARTITION}" &&
+	    { [ "${ENTRY_TYPE}" != efi ] || [ "${ENTRY_PARTITION}" = self ]; }
+}
+
+show_entry()
+{
+	read_entry "$1" || die "invalid boot entry: $1"
+	printf 'format=%s\nname=%s\ntype=%s\npath=%s\npartition=%s\n' \
+	    "${ENTRY_FORMAT}" "${ENTRY_MENU_NAME}" "${ENTRY_TYPE}" \
+	    "${ENTRY_PATH}" "${ENTRY_PARTITION}"
+}
+
+install_entry()
+{
+	source_file=${1:-${ENTRY_TEMPLATE}}
+	read_entry "${source_file}" || die "invalid boot entry: ${source_file}"
+	if [ "${ENTRY_TYPE}" = efi ]; then
+		[ -f "${ESP}${ENTRY_PATH}" ] ||
+		    die "EFI loader not found on ESP: ${ENTRY_PATH}"
+	fi
+	target=${ESP}/${ENTRY_NAME}
+	temporary=$(mktemp "${target}.XXXXXX") || die "cannot create boot entry"
+	trap 'rm -f "${temporary}"' EXIT HUP INT TERM
+	cp "${source_file}" "${temporary}"
+	mv -f "${temporary}" "${target}"
+	trap - EXIT HUP INT TERM
+	sync
+	echo "Installed ${target}."
 }
 
 check_esp()
@@ -253,7 +373,12 @@ show_now()
 	selected=$(ofwdump -P freebsd,boot-target -S /chosen 2>/dev/null || true)
 	[ -n "${selected}" ] ||
 	    die "current U-Boot did not publish its target; reboot with the updated firmware"
-	echo "Current U-Boot target: ${selected}"
+	mode=$(ofwdump -P freebsd,boot-entry-mode -S /chosen 2>/dev/null || true)
+	case "${mode}" in
+	config|legacy-efi) echo "Current U-Boot target: ${selected} (${mode})" ;;
+	'') echo "Current U-Boot target: ${selected}" ;;
+	*) die "current U-Boot published an invalid boot-entry mode" ;;
+	esac
 }
 
 show_watchdog()
@@ -276,7 +401,9 @@ self_test()
 	FIRMWARE_STORAGE=SPI
 	test_image=$(mktemp -t rk3588-uboot-tools) || exit 1
 	migration_image=$(mktemp -t rk3588-uboot-tools-migration) || exit 1
-	trap 'rm -f "${test_image}" "${migration_image}"' EXIT HUP INT TERM
+	entry_file=$(mktemp -t rk3588-uboot-entry) || exit 1
+	bad_entry=$(mktemp -t rk3588-uboot-entry-bad) || exit 1
+	trap 'rm -f "${test_image}" "${migration_image}" "${entry_file}" "${bad_entry}"' EXIT HUP INT TERM
 	truncate -s "${UPDATE_SIZE}" "${test_image}"
 	printf '%s\0%s\0' "${COMPAT_PREFIX}${EXPECTED_COMPAT}" \
 	    "${VERSION_PREFIX}self-test" | dd of="${test_image}" conv=notrunc status=none
@@ -310,6 +437,26 @@ self_test()
 	! valid_title ''
 	help | grep -q freebsd_default_boot
 	print_targets 'mmc0:2,usb0:2' usb0:2 | grep -q 'usb0:2 (current)'
+	read_entry "${ENTRY_TEMPLATE}"
+	[ "${ENTRY_MENU_NAME}:${ENTRY_TYPE}:${ENTRY_PATH}:${ENTRY_PARTITION}" = \
+	    'FreeBSD:efi:/EFI/FreeBSD/loader.efi:self' ]
+	printf '%s\n' 'format=1' 'name=Armbian' 'type=extlinux' \
+	    'path=/boot/extlinux/extlinux.conf' 'partition=2' > "${entry_file}"
+	read_entry "${entry_file}"
+	[ "${ENTRY_MENU_NAME}:${ENTRY_TYPE}:${ENTRY_PARTITION}" = \
+	    'Armbian:extlinux:2' ]
+	printf '%s\n' 'format=1' 'name=Bad' 'name=Duplicate' 'type=efi' \
+	    'path=/EFI/BOOT/BOOTAA64.EFI' > "${bad_entry}"
+	! read_entry "${bad_entry}"
+	printf '%s\n' 'format=1' 'name=Bad' 'type=script' 'path=/boot.scr' > "${bad_entry}"
+	! read_entry "${bad_entry}"
+	printf '%s\n' 'format=1' 'name=Bad' 'type=efi' 'path=relative.efi' > "${bad_entry}"
+	! read_entry "${bad_entry}"
+	printf '%s\n' 'format=1' 'name=Bad' 'type=efi' \
+	    'path=/EFI/BOOT/BOOTAA64.EFI' 'command=reset' > "${bad_entry}"
+	! read_entry "${bad_entry}"
+	truncate -s 1025 "${bad_entry}"
+	! read_entry "${bad_entry}"
 	echo "${0##*/}: self-test passed"
 }
 
@@ -440,6 +587,23 @@ watchdog)
 	have_logo_delay=0
 	check_esp
 	write_request
+	;;
+entry)
+	case "$#:${1:-}" in
+	1:show)
+		check_esp
+		show_entry "${ESP}/${ENTRY_NAME}"
+		;;
+	1:install)
+		check_esp
+		install_entry
+		;;
+	2:install)
+		check_esp
+		install_entry "$2"
+		;;
+	*) usage ;;
+	esac
 	;;
 upgrade)
 	case "$#:${1:-}" in

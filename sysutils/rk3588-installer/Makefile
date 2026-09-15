@@ -1,5 +1,5 @@
 PORTNAME=	rk3588-installer
-DISTVERSION=	0.5.7
+DISTVERSION=	0.5.8
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -18,5 +18,9 @@ PLIST_FILES=	sbin/rk3588-install
 do-install:
 	${INSTALL_SCRIPT} ${WRKDIR}/rk3588-install \
 	    ${STAGEDIR}${PREFIX}/sbin/rk3588-install
+
+do-test:
+	${SH} -n ${WRKDIR}/rk3588-install
+	${SH} ${WRKDIR}/rk3588-install selftest
 
 .include <bsd.port.mk>
