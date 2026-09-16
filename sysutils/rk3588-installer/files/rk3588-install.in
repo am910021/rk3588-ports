@@ -26,6 +26,14 @@ is_uint()
 	esac
 }
 
+selected_has()
+{
+	printf '%s\n' "$1" | awk -v wanted="$2" '
+	    { for (i = 1; i <= NF; i++) if ($i == wanted) found = 1 }
+	    END { exit !found }
+	'
+}
+
 partition_uuid()
 {
 	partition_provider=${1}p${2}
@@ -45,12 +53,13 @@ read_config()
 	*) die "FIRMWARE_MIB must be 16 or 32" ;;
 	esac
 	is_uint "${FIRMWARE_UPDATE_BYTES:-}" &&
-	    [ "${FIRMWARE_UPDATE_BYTES}" -gt 0 ] &&
+	    [ "${FIRMWARE_UPDATE_BYTES}" -gt $((64 * 512)) ] &&
 	    [ $((FIRMWARE_UPDATE_BYTES % 512)) -eq 0 ] &&
 	    [ "${FIRMWARE_UPDATE_BYTES}" -le $((FIRMWARE_MIB * 1024 * 1024)) ] ||
 	    die "FIRMWARE_UPDATE_BYTES must be a sector-aligned firmware prefix"
-	is_uint "${ESP_MIB:-}" && [ "${ESP_MIB}" -gt 0 ] ||
-	    die "ESP_MIB must be a positive integer"
+	is_uint "${ESP_MIB:-}" && [ "${ESP_MIB}" -ge 48 ] &&
+	    [ "${ESP_MIB}" -le 1024 ] ||
+	    die "ESP_MIB must be between 48 and 1024"
 	case "${ROOT_LABEL:-}" in
 	''|*[!A-Za-z0-9_-]*) die "invalid ROOT_LABEL" ;;
 	esac
@@ -71,6 +80,8 @@ calculate_layout()
 	swap_start=$((esp_start + esp_sectors))
 	swap_sectors=$((SWAP_MIB * 2048))
 	root_start=$((swap_start + swap_sectors))
+	secondary_root_start=$((esp_start + esp_sectors))
+	root_sectors=$((ROOT_MIB * 2048))
 	root_partition=3
 	[ "${SWAP_MIB}" -eq 0 ] || root_partition=4
 }
@@ -215,13 +226,17 @@ provider_list_uses_disk()
 	'
 }
 
-choose_target()
+identify_source_disks()
 {
 	source_provider=$(mounted_provider /)
 	[ -n "${source_provider}" ] || die "cannot resolve live root provider"
 	source_disks=$(source_provider_disks "${source_provider}") ||
 	    die "unsupported live root provider: ${source_provider}"
+}
 
+choose_target()
+{
+	identify_source_disks
 	if [ -n "${1:-}" ]; then
 		target_disk=${1#/dev/}
 	else
@@ -229,59 +244,216 @@ choose_target()
 		for disk in $(sysctl -n kern.disks); do
 			supported_target "${disk}" || continue
 			is_source_disk "${disk}" && continue
+			(validate_target_disk "${disk}") >/dev/null 2>&1 ||
+			    continue
 			set -- "$@" "${disk}" "$(target_description "${disk}")"
 		done
 		[ "$#" -gt 0 ] || die "no supported target disk is available"
 		exec 3>&1
-		target_disk=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		if new_target=$(dialog --backtitle "RK3588 FreeBSD Installer" \
 		    --title "Installation target" --menu \
 		    "Live root disk(s) ${source_disks} are excluded.\n\
-Choose the disk to erase and install:" 0 0 0 "$@" 2>&1 1>&3)
-		exec 3>&-
+Choose the disk to erase and install:" \
+		    0 0 0 "$@" 2>&1 1>&3); then
+			exec 3>&-
+			target_disk=${new_target}
+		else
+			exec 3>&-
+			return 1
+		fi
 	fi
 
-	supported_target "${target_disk}" ||
-	    die "unsupported target disk: ${target_disk}"
-	! is_source_disk "${target_disk}" ||
-	    die "refusing to overwrite live root disk ${target_disk}"
-	[ -c "/dev/${target_disk}" ] ||
-	    die "missing /dev/${target_disk}"
+	validate_target_disk "${target_disk}"
+}
 
+validate_target_disk()
+{
+	candidate_disk=$1
+	supported_target "${candidate_disk}" ||
+	    die "unsupported target disk: ${candidate_disk}"
+	! is_source_disk "${candidate_disk}" ||
+	    die "refusing to overwrite live root disk ${candidate_disk}"
+	[ -c "/dev/${candidate_disk}" ] ||
+	    die "missing /dev/${candidate_disk}"
 	for provider in $(mount -p | awk '{ print $1 }'); do
-		disk=$(provider_disk "${provider}" 2>/dev/null || true)
-		[ "${disk}" != "${target_disk}" ] ||
-		    die "${target_disk} still has mounted filesystems"
+		mounted_disk=$(provider_disk "${provider}" 2>/dev/null || true)
+		[ "${mounted_disk}" != "${candidate_disk}" ] ||
+		    die "${candidate_disk} still has mounted filesystems"
 	done
 	if command -v zpool >/dev/null 2>&1 &&
 	    zpool status -LP 2>/dev/null |
-	    provider_list_uses_disk "${target_disk}"; then
-		die "${target_disk} is used by an imported ZFS pool"
+	    provider_list_uses_disk "${candidate_disk}"; then
+		die "${candidate_disk} is used by an imported ZFS pool"
 	fi
+}
+
+disk_identity()
+{
+	geom disk list "$1" | awk '
+	    $1 == "ident:" { ident = $2; exit }
+	    END { print (ident == "" ? "unknown" : ident) }
+	'
+}
+
+minimum_vdev_disks()
+{
+	case "$1" in
+	stripe) echo 1 ;;
+	mirror) echo 2 ;;
+	raid10|raidz2) echo 4 ;;
+	raidz1) echo 3 ;;
+	raidz3) echo 5 ;;
+	*) return 1 ;;
+	esac
+}
+
+validate_vdev_disks()
+{
+	count=0
+	for disk in ${target_disks}; do
+		count=$((count + 1))
+	done
+	minimum=$(minimum_vdev_disks "${zfs_vdev}") ||
+	    die "invalid ZFS vdev type"
+	[ "${count}" -ge "${minimum}" ] ||
+	    die "${zfs_vdev} needs at least ${minimum} disks"
+	if [ "${zfs_vdev}" = raid10 ]; then
+		[ $((count % 2)) -eq 0 ] ||
+		    die "raid10 requires an even number of disks"
+	fi
+}
+
+choose_zfs_disks()
+{
+	[ "${filesystem}" = zfs ] || return 0
+	identify_source_disks
+	preferred_disk=
+	if [ "${1:-}" != edit ] && [ -n "${1:-}" ]; then
+		preferred_disk=${1#/dev/}
+		validate_target_disk "${preferred_disk}"
+	fi
+	interactive=YES
+	if [ "${1:-}" != edit ] &&
+	    [ -n "${RK3588_INSTALL_ZFS_DISKS:-}" ]; then
+		interactive=NO
+	fi
+	while :; do
+		if [ "${interactive}" = NO ]; then
+			selected=${RK3588_INSTALL_ZFS_DISKS}
+		else
+			set --
+			for disk in $(sysctl -n kern.disks); do
+				(validate_target_disk "${disk}") >/dev/null 2>&1 ||
+				    continue
+				case " ${target_disks:-} ${preferred_disk} " in
+				*" ${disk} "*) selected_state=on ;;
+				*) selected_state=off ;;
+				esac
+				set -- "$@" "${disk}" \
+				    "$(target_description "${disk}")" "${selected_state}"
+			done
+			[ "$#" -gt 0 ] ||
+			    die "no supported ZFS target disk is available"
+			exec 3>&1
+			if selected=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "ZFS member disks" --separate-output \
+			    --checklist "Select ALL disks to ERASE for ${zfs_vdev}.\n\
+The first selected disk (or explicit install disk) is the initial boot primary; it can be changed later in ZFS Configuration.\n\
+Live root disk(s) ${source_disks} are excluded:" \
+			    0 0 0 "$@" 2>&1 1>&3); then
+				exec 3>&-
+			else
+				exec 3>&-
+				return 1
+			fi
+		fi
+		new_target_disks=
+		layout_error=
+		error_title="Invalid ZFS disk"
+		for disk in ${selected}; do
+			case " ${new_target_disks} " in
+			*" ${disk} "*) layout_error="duplicate ZFS disk: ${disk}" ;;
+			esac
+			if [ -z "${layout_error}" ]; then
+				layout_error=$( (validate_target_disk "${disk}") 2>&1) ||
+				    true
+			fi
+			[ -z "${layout_error}" ] || break
+			new_target_disks="${new_target_disks}${new_target_disks:+ }${disk}"
+		done
+		if [ -z "${layout_error}" ] && [ -z "${new_target_disks}" ]; then
+			layout_error="Select at least one disk for ${zfs_vdev}."
+			error_title="No ZFS disks"
+		fi
+		if [ -z "${layout_error}" ] && [ -n "${preferred_disk}" ]; then
+			case " ${new_target_disks} " in
+			*" ${preferred_disk} "*) ;;
+			*) layout_error="explicit install disk ${preferred_disk} is not selected" ;;
+			esac
+		fi
+		if [ -n "${layout_error}" ]; then
+			[ "${interactive}" = YES ] || die "${layout_error}"
+			dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "${error_title}" --msgbox \
+			    "${layout_error}" 0 0 || true
+			continue
+		fi
+		old_target_disks=${target_disks:-}
+		old_target_disk=${target_disk:-}
+		target_disks=${new_target_disks}
+		if [ -n "${preferred_disk}" ]; then
+			target_disk=${preferred_disk}
+		else
+			case " ${target_disks} " in
+			*" ${old_target_disk} "*)
+				[ -n "${old_target_disk}" ] &&
+				    target_disk=${old_target_disk} ;;
+			*) target_disk=${target_disks%% *} ;;
+			esac
+		fi
+		if layout_error=$( (validate_vdev_disks) 2>&1); then
+			return 0
+		fi
+		target_disks=${old_target_disks}
+		if [ -n "${old_target_disk}" ]; then
+			target_disk=${old_target_disk}
+		else
+			unset target_disk
+		fi
+		[ "${interactive}" = YES ] || die "${layout_error}"
+		dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Invalid ZFS layout" --msgbox \
+		    "${layout_error}" 0 0 || true
+	done
 }
 
 choose_uboot()
 {
-	case "${target_disk}" in
-	mmcsd*) ;;
-	*)
+	uboot_disks=
+	for uboot_member in ${target_disks}; do
+		case "${uboot_member}" in
+		mmcsd*) uboot_disks="${uboot_disks} /dev/${uboot_member}" ;;
+		esac
+	done
+	uboot_disks=${uboot_disks# }
+	if [ -z "${uboot_disks}" ]; then
 		case "${RK3588_INSTALL_UBOOT:-NO}" in
 		NO) install_uboot=NO; return ;;
-		YES) die "U-Boot can only be written to an MMC target" ;;
+		YES) die "U-Boot can only be written to selected MMC disks" ;;
 		*) die "RK3588_INSTALL_UBOOT must be YES or NO" ;;
 		esac
-		;;
-	esac
+	fi
 	if [ -n "${RK3588_INSTALL_UBOOT:-}" ]; then
 		install_uboot=${RK3588_INSTALL_UBOOT}
 	else
 		exec 3>&1
 		install_uboot=$(dialog --backtitle "RK3588 FreeBSD Installer" \
 		    --title "Install U-Boot" --menu \
-		    "Write the bundled U-Boot firmware to /dev/${target_disk}?\n\n\
+		    "Write the bundled U-Boot firmware to every selected MMC disk?\n${uboot_disks}\n\n\
 Choose NO when boot firmware is provided by SPI or another disk." \
 		    0 0 0 \
 		    NO "Do not write or replace U-Boot" \
-		    YES "Write U-Boot to this MMC disk" 2>&1 1>&3)
+		    YES "Write U-Boot to all selected MMC disks" 2>&1 1>&3)
 		exec 3>&-
 	fi
 	case "${install_uboot}" in
@@ -290,38 +462,383 @@ Choose NO when boot firmware is provided by SPI or another disk." \
 	esac
 }
 
-choose_filesystem()
+choose_esp_size()
 {
-	if [ -n "${RK3588_INSTALL_FS:-}" ]; then
-		filesystem=${RK3588_INSTALL_FS}
+	[ "${install_uboot}" = YES ] ||
+	    [ -n "${RK3588_INSTALL_ESP_MIB:-}" ] || return 0
+	if [ -n "${RK3588_INSTALL_ESP_MIB:-}" ]; then
+		new_esp=${RK3588_INSTALL_ESP_MIB}
+	else
+		while :; do
+			exec 3>&1
+			if new_esp=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "ESP size" --inputbox \
+			    "ESP size in MiB on every selected disk (48-1024):" \
+			    0 0 "${chosen_esp_mib:-64}" 2>&1 1>&3); then
+				exec 3>&-
+			else
+				exec 3>&-
+				return 1
+			fi
+			if is_uint "${new_esp}" && [ "${new_esp}" -ge 48 ] &&
+			    [ "${new_esp}" -le 1024 ]; then
+				break
+			fi
+			dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "Invalid ESP size" --msgbox \
+			    "Enter an integer from 48 to 1024 MiB." 0 0
+		done
+	fi
+	is_uint "${new_esp}" && [ "${new_esp}" -ge 48 ] &&
+	    [ "${new_esp}" -le 1024 ] ||
+	    die "RK3588_INSTALL_ESP_MIB must be between 48 and 1024"
+	ESP_MIB=${new_esp}
+	chosen_esp_mib=${new_esp}
+}
+
+choose_distributions()
+{
+	[ -f "${BSDINSTALL_DISTDIR}/base.txz" ] &&
+	    [ -f "${BSDINSTALL_DISTDIR}/kernel.txz" ] ||
+	    die "offline base.txz and kernel.txz are required"
+	DISTRIBUTIONS="base.txz kernel.txz"
+	set --
+	for archive in "${BSDINSTALL_DISTDIR}"/*.txz; do
+		[ -f "${archive}" ] || continue
+		name=${archive##*/}
+		name=${name%.txz}
+		case "${name}" in base|kernel) continue ;; esac
+		case "${name}" in *[!A-Za-z0-9_-]*)
+			die "invalid distribution name: ${name}" ;;
+		esac
+		set -- "$@" "${name}" "Optional offline distribution" off
+	done
+	if [ "$#" -eq 0 ] &&
+	    [ -z "${RK3588_INSTALL_DISTRIBUTIONS:-}" ]; then
+		export DISTRIBUTIONS
+		return
+	fi
+	if [ -n "${RK3588_INSTALL_DISTRIBUTIONS:-}" ]; then
+		selected=${RK3588_INSTALL_DISTRIBUTIONS}
 	else
 		exec 3>&1
-		filesystem=$(dialog --backtitle "RK3588 FreeBSD Installer" \
-		    --title "Root filesystem" --menu \
-		    "Choose the target root filesystem:" 0 0 0 \
-		    ufs "UFS with soft updates" \
-		    zfs "ZFS root pool" 2>&1 1>&3)
+		if selected=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Distribution Select" --separate-output --checklist \
+		    "Choose optional components on this USB.\nBase and kernel are always installed." \
+		    0 0 0 "$@" 2>&1 1>&3); then
+			exec 3>&-
+		else
+			exec 3>&-
+			return 1
+		fi
+	fi
+	for name in ${selected}; do
+		case "${name}" in base|kernel) continue ;; esac
+		case "${name}" in *[!A-Za-z0-9_-]*)
+			die "invalid distribution name: ${name}" ;;
+		esac
+		[ -f "${BSDINSTALL_DISTDIR}/${name}.txz" ] ||
+		    die "selected distribution is not on this USB: ${name}"
+		case " ${DISTRIBUTIONS} " in
+		*" ${name}.txz "*) die "duplicate distribution: ${name}" ;;
+		esac
+		DISTRIBUTIONS="${DISTRIBUTIONS} ${name}.txz"
+	done
+	export DISTRIBUTIONS
+}
+
+choose_partitioning()
+{
+	if [ -n "${RK3588_INSTALL_PARTITION_MODE:-}" ]; then
+		partition_mode=${RK3588_INSTALL_PARTITION_MODE}
+	elif [ -n "${RK3588_INSTALL_FS:-}" ]; then
+		partition_mode="auto-${RK3588_INSTALL_FS}"
+	else
+		exec 3>&1
+		partition_mode=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Partitioning" --menu \
+		    "Choose how to prepare the target disk(s):" 0 0 0 \
+		    auto-zfs "Guided ZFS root (one or more disks)" \
+		    auto-ufs "Guided UFS root (one disk)" \
+		    manual "Choose root and swap sizes (RK3588 GPT layout)" \
+		    shell "Inspect disks in a shell, then choose guided layout" \
+		    2>&1 1>&3)
 		exec 3>&-
 	fi
-	case "${filesystem}" in
-	ufs|zfs) ;;
-	*) die "filesystem must be ufs or zfs" ;;
+	case "${partition_mode}" in
+	auto-ufs) filesystem=ufs ;;
+	auto-zfs) filesystem=zfs ;;
+	manual)
+		if [ -n "${RK3588_INSTALL_FS:-}" ]; then
+			filesystem=${RK3588_INSTALL_FS}
+		else
+			exec 3>&1
+			filesystem=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "Expert root filesystem" --menu \
+			    "Select the root filesystem for the expert layout:" \
+			    0 0 0 ufs UFS zfs ZFS 2>&1 1>&3)
+			exec 3>&-
+		fi
+		case "${filesystem}" in ufs|zfs) ;; *) die "invalid filesystem" ;; esac
+		;;
+	shell)
+		dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Expert shell" --msgbox \
+		    "A shell will open for disk inspection. No disk has been erased.\nExit the shell to return to the guided partitioning menu." 0 0
+		"${SHELL:-/bin/sh}"
+		unset RK3588_INSTALL_PARTITION_MODE
+		choose_partitioning
+		;;
+	*) die "invalid partitioning mode: ${partition_mode}" ;;
 	esac
+}
+
+dialog_menu_select()
+{
+	menu_title=$1
+	menu_default=$2
+	menu_prompt=$3
+	shift 3
+	# This helper runs inside $(...); stdout there is a pipe, not the console.
+	exec 3>/dev/tty
+	if menu_value=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+	    --title "${menu_title}" --default-item "${menu_default}" \
+	    --menu "${menu_prompt}" 0 0 0 "$@" 2>&1 1>&3); then
+		exec 3>&-
+		printf '%s\n' "${menu_value}"
+	else
+		exec 3>&-
+		return 1
+	fi
+}
+
+choose_zfs_vdev()
+{
+	dialog_menu_select "ZFS virtual device" "${zfs_vdev}" \
+	    "Choose layout before selecting the member disks:" \
+	    stripe "1+ disks, no redundancy" \
+	    mirror "2+ disks, redundancy" \
+	    raid10 "4+ even disks, striped mirrors" \
+	    raidz1 "3+ disks, one parity" \
+	    raidz2 "4+ disks, two parity" \
+	    raidz3 "5+ disks, three parity"
+}
+
+edit_zfs_pool_name()
+{
+	exec 3>&1
+	if new_pool=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+	    --title "ZFS pool name" --inputbox \
+	    "Name of the new boot pool:" 0 0 "${ZFS_POOL_NAME}" \
+	    2>&1 1>&3); then
+		exec 3>&-
+	else
+		exec 3>&-
+		return 1
+	fi
+	case "${new_pool}" in
+	''|[!A-Za-z]*|*[!A-Za-z0-9_-]*)
+		dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Invalid pool name" --msgbox \
+		    "Pool names must begin with a letter and contain only letters, digits, underscore or hyphen." 0 0
+		return 1
+		;;
+	esac
+	if zpool list -H -o name "${new_pool}" >/dev/null 2>&1; then
+		dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Pool name in use" --msgbox \
+		    "${new_pool} is already imported. Choose another name before erasing any disk." 0 0
+		return 1
+	fi
+	ZFS_POOL_NAME=${new_pool}
+}
+
+show_zfs_disk_info()
+{
+	set --
+	for info_candidate in $(sysctl -n kern.disks); do
+		supported_target "${info_candidate}" || continue
+		set -- "$@" "${info_candidate}" \
+		    "$(target_description "${info_candidate}")"
+	done
+	[ "$#" -gt 0 ] || return 1
+	info_disk=$(dialog_menu_select "Disk Info" "${target_disk}" \
+	    "Read-only information; live root disk(s): ${source_disks}" \
+	    "$@") || return 1
+	info_file=${install_work}/disk-info.txt
+	{
+		printf 'Disk: /dev/%s\n\n' "${info_disk}"
+		diskinfo -v "/dev/${info_disk}" 2>&1 || true
+		printf '\nGPT:\n'
+		gpart show "${info_disk}" 2>&1 || true
+		printf '\nGEOM disk:\n'
+		geom disk list "${info_disk}" 2>&1 || true
+	} > "${info_file}"
+	dialog --backtitle "RK3588 FreeBSD Installer" \
+	    --title "Disk Info: ${info_disk}" --textbox \
+	    "${info_file}" 0 0 || true
+}
+
+choose_zfs_settings()
+{
+	if [ "${1:-}" != edit ]; then
+		zfs_ashift=${RK3588_INSTALL_ZFS_ASHIFT:-12}
+		zfs_recordsize=${RK3588_INSTALL_ZFS_RECORDSIZE:-128K}
+		zfs_compression=${RK3588_INSTALL_ZFS_COMPRESSION:-lz4}
+		SWAP_MIB=${RK3588_INSTALL_SWAP_MIB:-0}
+		ROOT_MIB=0
+	fi
+	case "${zfs_ashift}" in 9|12|13) ;; *) die "invalid ZFS ashift" ;; esac
+	case "${zfs_recordsize}" in 16K|128K|1M) ;;
+	*) die "invalid ZFS recordsize" ;; esac
+	case "${zfs_compression}" in lz4|zstd|off) ;;
+	*) die "invalid ZFS compression" ;; esac
+	case "${zfs_vdev}" in stripe|mirror|raid10|raidz1|raidz2|raidz3) ;;
+	*) die "invalid ZFS vdev type" ;; esac
+	is_uint "${SWAP_MIB}" && [ "${SWAP_MIB}" -le 1048576 ] ||
+	    die "swap size must be between 0 and 1048576 MiB"
+	while :; do
+		zfs_disk_count=0
+		for zfs_member in ${target_disks}; do
+			zfs_disk_count=$((zfs_disk_count + 1))
+		done
+		zfs_action=$(dialog_menu_select "ZFS Configuration" Install \
+		    "Review settings before any disk is erased.\nGPT/UEFI: ${FIRMWARE_MIB} MiB firmware reserve + ${ESP_MIB} MiB ESP on each disk.\nGELI and mirrored swap are not supported." \
+		    Install "Proceed with installation" \
+		    Layout "${zfs_vdev}: ${zfs_disk_count} disk(s)" \
+		    Boot "Primary boot disk: ${target_disk}" \
+		    Refresh "Refresh kernel disk list" \
+		    Info "Read-only disk information" \
+		    Pool "Pool name: ${ZFS_POOL_NAME}" \
+		    Sector "Sector alignment (ashift): ${zfs_ashift}" \
+		    Record "Dataset recordsize: ${zfs_recordsize}" \
+		    Compress "Compression: ${zfs_compression}" \
+		    Swap "Swap on primary disk: ${SWAP_MIB} MiB" \
+		    Policy "Show fixed RK3588 boot layout") || return 1
+		case "${zfs_action}" in
+		Install)
+			if layout_error=$( (validate_vdev_disks) 2>&1); then
+				if zpool list -H -o name "${ZFS_POOL_NAME}" \
+				    >/dev/null 2>&1; then
+					dialog --backtitle "RK3588 FreeBSD Installer" \
+					    --title "Pool name in use" --msgbox \
+					    "${ZFS_POOL_NAME} is already imported. Choose another pool name." 0 0
+				else
+					return 0
+				fi
+			else
+				dialog --backtitle "RK3588 FreeBSD Installer" \
+				    --title "Invalid ZFS layout" --msgbox \
+				    "${layout_error}" 0 0
+			fi
+			;;
+		Layout)
+			new_vdev=$(choose_zfs_vdev) || continue
+			old_vdev=${zfs_vdev}
+			zfs_vdev=${new_vdev}
+			if ! choose_zfs_disks edit; then
+				zfs_vdev=${old_vdev}
+			fi
+			;;
+		Boot)
+			set --
+			for boot_member in ${target_disks}; do
+				set -- "$@" "${boot_member}" \
+				    "$(target_description "${boot_member}")"
+			done
+			new_boot=$(dialog_menu_select "ZFS boot primary" \
+			    "${target_disk}" \
+			    "Select only from the existing ${zfs_vdev} members:" \
+			    "$@") || continue
+			target_disk=${new_boot}
+			;;
+		Refresh)
+			dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "Kernel disk list" --msgbox \
+			    "Current disks: $(sysctl -n kern.disks)\nOpen Layout or Boot to refresh their selection lists." 0 0
+			;;
+		Info) show_zfs_disk_info || true ;;
+		Pool) edit_zfs_pool_name || true ;;
+		Sector)
+			new_value=$(dialog_menu_select "ZFS sector alignment" \
+			    "${zfs_ashift}" "ashift is fixed at vdev creation; GPT partitions remain MiB-aligned:" \
+			    12 "4 KiB sectors (recommended)" \
+			    9 "512-byte sectors" \
+			    13 "8 KiB sectors") || continue
+			zfs_ashift=${new_value}
+			;;
+		Record)
+			new_value=$(dialog_menu_select "ZFS dataset block size" \
+			    "${zfs_recordsize}" "Root dataset recordsize and inherited descendants:" \
+			    128K "General-purpose blocks" \
+			    16K "Small random-I/O blocks" \
+			    1M "Large sequential-I/O blocks") || continue
+			zfs_recordsize=${new_value}
+			;;
+		Compress)
+			new_value=$(dialog_menu_select "ZFS compression" \
+			    "${zfs_compression}" "Root-pool compression policy:" \
+			    lz4 "Fast compression" zstd "Higher ratio" \
+			    off "No compression") || continue
+			zfs_compression=${new_value}
+			;;
+		Swap) choose_swap edit || true ;;
+		Policy)
+			dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "Fixed RK3588 boot layout" --msgbox \
+			    "Each selected disk receives a ${FIRMWARE_MIB} MiB firmware reservation and ${ESP_MIB} MiB GPT ESP. Root is ZFS; swap is only on the primary disk. Boot firmware is written only if explicitly chosen later, to every selected eMMC/SD disk. GPT/UEFI is required; BIOS, MBR, GELI and mirrored swap are unavailable." 0 0
+			;;
+		esac
+	done
 }
 
 choose_swap()
 {
-	if [ -n "${RK3588_INSTALL_SWAP_MIB:-}" ]; then
+	if [ "${1:-}" != edit ] &&
+	    [ -n "${RK3588_INSTALL_SWAP_MIB:-}" ]; then
 		SWAP_MIB=${RK3588_INSTALL_SWAP_MIB}
 	else
 		exec 3>&1
-		SWAP_MIB=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		if new_swap=$(dialog --backtitle "RK3588 FreeBSD Installer" \
 		    --title "Swap size" --inputbox \
 		    "Swap partition size in MiB (0 disables swap):" \
-		    0 0 "0" 2>&1 1>&3)
+		    0 0 "${SWAP_MIB:-0}" 2>&1 1>&3); then
+			exec 3>&-
+		else
+			exec 3>&-
+			return 1
+		fi
+		if ! is_uint "${new_swap}" ||
+		    [ "${new_swap}" -gt 1048576 ]; then
+			dialog --backtitle "RK3588 FreeBSD Installer" \
+			    --title "Invalid swap size" --msgbox \
+			    "Swap size must be between 0 and 1048576 MiB." 0 0
+			return 1
+		fi
+		SWAP_MIB=${new_swap}
+	fi
+	is_uint "${SWAP_MIB}" && [ "${SWAP_MIB}" -le 1048576 ] ||
+	    die "swap size must be between 0 and 1048576 MiB"
+}
+
+choose_root_size()
+{
+	[ "${1:-}" = edit ] || ROOT_MIB=0
+	[ "${partition_mode}" = manual ] || return 0
+	if [ -n "${RK3588_INSTALL_ROOT_MIB:-}" ]; then
+		ROOT_MIB=${RK3588_INSTALL_ROOT_MIB}
+	else
+		exec 3>&1
+		ROOT_MIB=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Manual root size" --inputbox \
+		    "Root partition size in MiB (0 uses all remaining space).\nOther partitions retain the RK3588 firmware/ESP layout:" \
+		    0 0 "${ROOT_MIB:-0}" 2>&1 1>&3)
 		exec 3>&-
 	fi
-	is_uint "${SWAP_MIB}" || die "swap size must be a non-negative integer"
+	is_uint "${ROOT_MIB}" && [ "${ROOT_MIB}" -le 1048576 ] ||
+	    die "root size must be between 0 and 1048576 MiB"
+	[ "${ROOT_MIB}" -eq 0 ] || [ "${ROOT_MIB}" -ge 1024 ] ||
+	    die "manual root must be at least 1024 MiB"
 }
 
 choose_rk3588_services()
@@ -340,14 +857,16 @@ choose_rk3588_services()
 		    dwwdt "Hardware watchdog (dwwdt and watchdogd)" off \
 		    2>&1 1>&3)
 		exec 3>&-
-		case " ${rk3588_services} " in
-		*" rtc "*) enable_rtc=YES ;;
-		*) enable_rtc=NO ;;
-		esac
-		case " ${rk3588_services} " in
-		*" dwwdt "*) enable_watchdog=YES ;;
-		*) enable_watchdog=NO ;;
-		esac
+		if selected_has "${rk3588_services}" rtc; then
+			enable_rtc=YES
+		else
+			enable_rtc=NO
+		fi
+		if selected_has "${rk3588_services}" dwwdt; then
+			enable_watchdog=YES
+		else
+			enable_watchdog=NO
+		fi
 	fi
 	case "${enable_rtc}" in
 	YES|NO) ;;
@@ -361,40 +880,118 @@ choose_rk3588_services()
 
 confirm_install()
 {
-	[ "${RK3588_INSTALL_ASSUME_YES:-NO}" = YES ] && return
+	selected_disks=
+	selected_count=0
+	: > "${install_work}/confirmed-disks"
+	for selected_disk in ${target_disks}; do
+		selected_count=$((selected_count + 1))
+		selected_identity=$(disk_identity "${selected_disk}")
+		if [ "${selected_identity}" = unknown ] &&
+		    [ "${target_disks}" != "${target_disk}" ]; then
+			die "cannot confirm serial identity for ${selected_disk}"
+		fi
+		selected_bytes=$(diskinfo "/dev/${selected_disk}" |
+		    awk '{ print $3 }')
+		is_uint "${selected_bytes}" ||
+		    die "cannot confirm capacity for ${selected_disk}"
+		printf '%s\t%s\t%s\n' "${selected_disk}" \
+		    "${selected_identity}" "${selected_bytes}" >> \
+		    "${install_work}/confirmed-disks"
+		selected_disks="${selected_disks}/dev/${selected_disk} (${selected_identity}, $(target_description "${selected_disk}"))\n"
+	done
+	if [ "${RK3588_INSTALL_ASSUME_YES:-NO}" = YES ]; then
+		[ "${selected_count}" -eq 1 ] ||
+		    die "unattended multi-disk erase is not allowed"
+		return
+	fi
+	if [ "${filesystem}" = zfs ]; then
+		selected_disks="${selected_disks}\nZFS: ${zfs_vdev}; ashift=${zfs_ashift}; recordsize=${zfs_recordsize}; compression=${zfs_compression}\n"
+	fi
+	selected_disks="${selected_disks}\nBoot disk: ${target_disk}; install U-Boot: ${install_uboot}; MMC targets: ${uboot_disks:-none}\nFirmware reserve: ${FIRMWARE_MIB} MiB; ESP: ${ESP_MIB} MiB\nSwap on boot disk: ${SWAP_MIB} MiB; root: ${ROOT_MIB:-0} MiB (0=remaining)\n"
+	if [ "${selected_count}" -gt 1 ]; then
+		exec 3>&1
+		confirmation=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Destroy ${selected_count} disks" --inputbox \
+		    "ALL DATA on these disks will be destroyed:\n\n${selected_disks}\n\
+Type ERASE to confirm; anything else cancels:" 0 0 2>&1 1>&3)
+		exec 3>&-
+		[ "${confirmation}" = ERASE ] || return 1
+		return
+	fi
 	dialog --backtitle "RK3588 FreeBSD Installer" \
 	    --title "Destroy ${target_disk}" --defaultno --yesno \
-	    "ALL DATA on /dev/${target_disk} will be destroyed.\n\n\
+	    "ALL DATA on this disk will be destroyed:\n${selected_disks}\n\
 Live root disk(s): ${source_disks}\n\
-Target: /dev/${target_disk}\n\
 Current boot storage: ${storage_name}\n\
-Install U-Boot on target: ${install_uboot}\n\
-Filesystem: ${filesystem}\n\
+Install U-Boot on selected MMC disks (${uboot_disks:-none}): ${install_uboot}\n\
+Partitioning: ${partition_mode}; filesystem: ${filesystem}\n\
 Swap: ${SWAP_MIB} MiB\n\
 Firmware area: ${FIRMWARE_MIB} MiB\n\n\
 Continue?" 0 0 ||
-	    exit 0
+	    return 1
 }
 
 check_capacity()
 {
-	disk_info=$(diskinfo "/dev/${target_disk}")
-	sector_size=$(echo "${disk_info}" | awk '{ print $2 }')
-	[ "${sector_size}" = 512 ] ||
-	    die "${target_disk} must expose 512-byte logical sectors"
-	media_bytes=$(echo "${disk_info}" | awk '{ print $3 }')
-	is_uint "${media_bytes}" || die "cannot read ${target_disk} capacity"
-	minimum_bytes=$(((root_start + 2097152) * 512))
-	[ "${media_bytes}" -ge "${minimum_bytes}" ] ||
-	    die "${target_disk} is too small; at least 1 GiB root space is required"
+	for capacity_disk in ${target_disks}; do
+		disk_info=$(diskinfo "/dev/${capacity_disk}")
+		sector_size=$(echo "${disk_info}" | awk '{ print $2 }')
+		[ "${sector_size}" = 512 ] ||
+		    die "${capacity_disk} must expose 512-byte logical sectors"
+		media_bytes=$(echo "${disk_info}" | awk '{ print $3 }')
+		is_uint "${media_bytes}" ||
+		    die "cannot read ${capacity_disk} capacity"
+		if [ "${capacity_disk}" = "${target_disk}" ]; then
+			minimum_bytes=$(((root_start + 2097152 + 40) * 512))
+		else
+			minimum_bytes=$(((secondary_root_start + 2097152 + 40) * 512))
+		fi
+		if [ "${ROOT_MIB}" -gt 0 ]; then
+			if [ "${capacity_disk}" = "${target_disk}" ]; then
+				minimum_bytes=$(((root_start + root_sectors + 40) * 512))
+			else
+				minimum_bytes=$(((secondary_root_start + root_sectors + 40) * 512))
+			fi
+		fi
+		[ "${media_bytes}" -ge "${minimum_bytes}" ] ||
+		    die "${capacity_disk} is too small; at least 1 GiB root space is required"
+	done
+}
+
+preflight_install()
+{
+	for required_file in freebsd.dtb rc.conf.base loader.conf.base; do
+		[ -f "${PAYLOAD}/${required_file}" ] ||
+		    die "missing ${PAYLOAD}/${required_file}"
+	done
+	[ -x /usr/local/sbin/pkg ] ||
+	    die "live image is missing the prebuilt pkg package"
+	[ -f "${PAYLOAD}/uboot-tools.pkg" ] ||
+	    die "missing offline rk3588-uboot-tools package"
+	if [ "${filesystem}" = zfs ] &&
+	    zpool list -H -o name "${ZFS_POOL_NAME}" >/dev/null 2>&1; then
+		die "ZFS pool ${ZFS_POOL_NAME} is already imported"
+	fi
+	if [ "${install_uboot}" = YES ]; then
+		[ -f "${PAYLOAD}/firmware-update.bin" ] ||
+		    die "missing ${PAYLOAD}/firmware-update.bin"
+		[ "$(stat -f %z "${PAYLOAD}/firmware-update.bin")" -eq \
+		    "${FIRMWARE_UPDATE_BYTES}" ] ||
+		    die "firmware-update.bin has an unexpected size"
+	fi
+	bsdinstall checksum
 }
 
 install_firmware()
 {
+	firmware_disk=$1
 	[ "${install_uboot}" = YES ] || {
-		echo "Skipping U-Boot write to /dev/${target_disk}"
+		echo "Skipping U-Boot write to /dev/${firmware_disk}"
 		return
 	}
+	case "${firmware_disk}" in mmcsd*) ;; *) die "refusing U-Boot write to non-MMC disk" ;; esac
+	selected_has "${target_disks}" "${firmware_disk}" ||
+	    die "refusing U-Boot write to unselected disk"
 
 	firmware=${PAYLOAD}/firmware-update.bin
 	firmware_sectors=$((FIRMWARE_UPDATE_BYTES / 512))
@@ -402,41 +999,91 @@ install_firmware()
 	[ "$(stat -f %z "${firmware}")" -eq "${FIRMWARE_UPDATE_BYTES}" ] ||
 	    die "${firmware} has an unexpected size"
 
-	echo "Writing RK3588 firmware prefix to /dev/${target_disk}"
-	dd if="${firmware}" of="/dev/${target_disk}" bs=512 \
+	echo "Writing RK3588 firmware prefix to /dev/${firmware_disk}"
+	dd if="${firmware}" of="/dev/${firmware_disk}" bs=512 \
 	    count="${firmware_sectors}" conv=notrunc,fsync status=none
 	cmp -s -n "${FIRMWARE_UPDATE_BYTES}" \
-	    "${firmware}" "/dev/${target_disk}" ||
+	    "${firmware}" "/dev/${firmware_disk}" ||
 	    die "firmware readback verification failed"
 	echo "Firmware readback verification passed"
 }
 
 partition_target()
 {
-	if gpart show "${target_disk}" >/dev/null 2>&1; then
-		gpart destroy -F "${target_disk}"
+	for member_disk in ${target_disks}; do
+		validate_target_disk "${member_disk}"
+		verify_confirmed_disk "${member_disk}"
+		partition_member "${member_disk}"
+	done
+	partition_guid_check
+}
+
+verify_confirmed_disk()
+{
+	member_snapshot=$(awk -F '\t' -v disk="$1" \
+	    '$1 == disk { print $2 "\t" $3; exit }' \
+	    "${install_work}/confirmed-disks")
+	member_current=$(printf '%s\t%s' "$(disk_identity "$1")" \
+	    "$(diskinfo "/dev/$1" | awk '{ print $3 }')")
+	[ -n "${member_snapshot}" ] &&
+	    [ "${member_snapshot}" = "${member_current}" ] ||
+	    die "$1 identity or capacity changed after erase confirmation"
+}
+
+partition_member()
+{
+	member_disk=$1
+	if gpart show "${member_disk}" >/dev/null 2>&1; then
+		gpart destroy -F "${member_disk}"
 	fi
-	install_firmware
-	gpart create -s gpt "${target_disk}"
-	firmware_start=$(gpart show -p "${target_disk}" |
+	case "${member_disk}" in
+	mmcsd*) install_firmware "${member_disk}" ;;
+	esac
+	gpart create -s gpt "${member_disk}"
+	member_firmware_start=$(gpart show -p "${member_disk}" |
 	    awk '$3 == "-" && $4 == "free" { print $1; exit }')
-	is_uint "${firmware_start}" ||
+	is_uint "${member_firmware_start}" ||
 	    die "cannot determine first usable GPT sector"
-	[ "${firmware_start}" -le 64 ] ||
+	[ "${member_firmware_start}" -le 64 ] ||
 	    die "GPT metadata overlaps idbloader at LBA 64"
-	firmware_sectors=$((reserve_sectors - firmware_start))
-	[ "${firmware_sectors}" -gt 0 ] ||
+	member_firmware_sectors=$((reserve_sectors - member_firmware_start))
+	[ "${member_firmware_sectors}" -gt 0 ] ||
 	    die "firmware reservation is too small"
-	gpart add -b "${firmware_start}" -s "${firmware_sectors}" \
-	    -t freebsd-boot -l rk3588_firmware "${target_disk}"
+	gpart add -b "${member_firmware_start}" -s "${member_firmware_sectors}" \
+	    -t "!b88672e6-80ac-46b0-b8b4-627b87f63119" \
+	    -l rk3588_firmware "${member_disk}"
 	gpart add -b "${esp_start}" -s "${esp_sectors}" \
-	    -t efi -l EFI "${target_disk}"
-	if [ "${SWAP_MIB}" -gt 0 ]; then
+	    -t efi -l EFI "${member_disk}"
+	if [ "${member_disk}" = "${target_disk}" ] &&
+	    [ "${SWAP_MIB}" -gt 0 ]; then
 		gpart add -b "${swap_start}" -s "${swap_sectors}" \
-		    -t freebsd-swap -l freebsd_swap "${target_disk}"
+		    -t freebsd-swap -l freebsd_swap "${member_disk}"
 	fi
-	gpart add -b "${root_start}" -t "freebsd-${filesystem}" \
-	    -l freebsd_root "${target_disk}"
+	if [ "${member_disk}" = "${target_disk}" ]; then
+		member_root_start=${root_start}
+	else
+		member_root_start=${secondary_root_start}
+	fi
+	if [ "${ROOT_MIB}" -gt 0 ]; then
+		gpart add -b "${member_root_start}" -s "${root_sectors}" \
+		    -t "freebsd-${filesystem}" -l freebsd_root "${member_disk}"
+	else
+		gpart add -b "${member_root_start}" \
+		    -t "freebsd-${filesystem}" -l freebsd_root "${member_disk}"
+	fi
+	case "${member_disk}:${install_uboot}" in
+	mmcsd*:YES)
+		offset=$((64 * 512))
+		cmp -s -i "${offset}:${offset}" \
+		    -n "$((FIRMWARE_UPDATE_BYTES - offset))" \
+		    "${firmware}" "/dev/${member_disk}" ||
+		    die "firmware verification after GPT creation failed"
+		echo "Firmware verification after GPT creation passed on ${member_disk}" ;;
+	esac
+}
+
+partition_guid_check()
+{
 	esp_uuid=$(partition_uuid "${target_disk}" 2)
 	root_uuid=$(partition_uuid "${target_disk}" "${root_partition}")
 	[ -n "${esp_uuid}" ] || die "cannot determine ESP partition GUID"
@@ -447,14 +1094,18 @@ partition_target()
 		[ -n "${swap_uuid}" ] ||
 		    die "cannot determine swap partition GUID"
 	fi
-	if [ "${install_uboot}" = YES ]; then
-		offset=$((64 * 512))
-		cmp -s -i "${offset}:${offset}" \
-		    -n "$((FIRMWARE_UPDATE_BYTES - offset))" \
-		    "${firmware}" "/dev/${target_disk}" ||
-		    die "firmware verification after GPT creation failed"
-		echo "Firmware verification after GPT creation passed"
-	fi
+	for guid_disk in ${target_disks}; do
+		[ -n "$(partition_uuid "${guid_disk}" 2)" ] ||
+		    die "cannot determine ${guid_disk} ESP GUID"
+		if [ "${guid_disk}" = "${target_disk}" ]; then
+			guid_root_partition=${root_partition}
+		else
+			guid_root_partition=3
+		fi
+		[ -n "$(partition_uuid "${guid_disk}" \
+		    "${guid_root_partition}")" ] ||
+		    die "cannot determine ${guid_disk} root GUID"
+	done
 }
 
 prepare_bsdinstall()
@@ -467,14 +1118,46 @@ prepare_bsdinstall()
 	mkdir -p "${BSDINSTALL_TMPETC}" "${BSDINSTALL_TMPBOOT}"
 	: > "${PATH_FSTAB}"
 
+	# UART-only installs can safely keep the default keymap.
 	bsdinstall keymap || true
 	bsdinstall hostname
+}
+
+create_zfs_pool()
+{
+	set --
+	vdev_pair_count=0
+	case "${zfs_vdev}" in
+	mirror|raidz1|raidz2|raidz3) set -- "${zfs_vdev}" ;;
+	esac
+	for vdev_disk in ${target_disks}; do
+		if [ "${vdev_disk}" = "${target_disk}" ]; then
+			vdev_partition=${root_partition}
+		else
+			vdev_partition=3
+		fi
+		if [ "${zfs_vdev}" = raid10 ] &&
+		    [ "${vdev_pair_count}" -eq 0 ]; then
+			set -- "$@" mirror
+		fi
+		set -- "$@" "/dev/${vdev_disk}p${vdev_partition}"
+		vdev_pair_count=$(((vdev_pair_count + 1) % 2))
+	done
+	zpool create -f -o "ashift=${zfs_ashift}" \
+	    -R "${BSDINSTALL_CHROOT}" -O atime=off \
+	    -O "compression=${zfs_compression}" \
+	    -O "recordsize=${zfs_recordsize}" -O mountpoint=none \
+	    "${ZFS_POOL_NAME}" "$@"
 }
 
 mount_target()
 {
 	mkdir -p "${BSDINSTALL_CHROOT}"
 	newfs_msdos -F 16 -L EFI "/dev/${target_disk}p2" >/dev/null
+	for esp_disk in ${target_disks}; do
+		[ "${esp_disk}" = "${target_disk}" ] ||
+		    newfs_msdos -F 16 -L EFI "/dev/${esp_disk}p2" >/dev/null
+	done
 
 	if [ "${filesystem}" = ufs ]; then
 		zpool labelclear -f "/dev/${target_disk}p${root_partition}" \
@@ -487,10 +1170,7 @@ mount_target()
 		printf '/dev/gptid/%s\t/\tufs\trw,noatime\t1\t1\n' \
 		    "${root_uuid}" >> "${PATH_FSTAB}"
 	else
-		zpool create -f -R "${BSDINSTALL_CHROOT}" \
-		    -O atime=off -O compression=lz4 -O mountpoint=none \
-		    "${ZFS_POOL_NAME}" \
-		    "/dev/${target_disk}p${root_partition}"
+		create_zfs_pool
 		pool_created=1
 		zfs create -o mountpoint=none "${ZFS_POOL_NAME}/ROOT"
 		zfs create -o mountpoint=/ "${ZFS_POOL_NAME}/ROOT/default"
@@ -518,7 +1198,7 @@ merge_config()
 	overlay=${install_work}/${name}.installed
 	merged=${install_work}/${name}.merged
 
-	[ -f "${baseline}" ] || return
+	[ -f "${baseline}" ] || return 0
 	[ -f "${target}" ] || : > "${target}"
 	cp -p "${target}" "${overlay}"
 	awk '
@@ -684,7 +1364,6 @@ configure_target()
 
 configure_freebsd()
 {
-	bsdinstall checksum
 	bsdinstall distextract
 	bsdinstall bootconfig
 	bsdinstall rootpass
@@ -702,13 +1381,39 @@ configure_freebsd()
 
 	bsdinstall config
 	configure_target
+	replicate_esp
 	bsdinstall entropy
+}
+
+replicate_esp()
+{
+	[ "${filesystem}" = zfs ] || return 0
+	for replica_disk in ${target_disks}; do
+		[ "${replica_disk}" = "${target_disk}" ] && continue
+		secondary_esp_mount=${install_work}/esp-${replica_disk}
+		mkdir -p "${secondary_esp_mount}"
+		mount -t msdosfs "/dev/${replica_disk}p2" \
+		    "${secondary_esp_mount}"
+		secondary_esp_mounted=1
+		# FAT cannot preserve all source timestamps (notably the ESP root).
+		cp -R "${BSDINSTALL_CHROOT}/boot/efi/." \
+		    "${secondary_esp_mount}/"
+		# A one-shot U-Boot request belongs only on the primary ESP.
+		rm -f "${secondary_esp_mount}/uboot-env.request" \
+		    "${secondary_esp_mount}/uboot-spi-update.request"
+		sync
+		umount "${secondary_esp_mount}"
+		secondary_esp_mounted=0
+	done
 }
 
 cleanup()
 {
 	set +e
 	sync
+	if [ "${secondary_esp_mounted:-0}" = 1 ]; then
+		umount "${secondary_esp_mount}"
+	fi
 	if [ "${esp_mounted:-0}" = 1 ]; then
 		umount "${BSDINSTALL_CHROOT}/boot/efi"
 	fi
@@ -734,22 +1439,50 @@ install_system()
 	*) die "unsupported RK3588 U-Boot storage value: ${storage}" ;;
 	esac
 	echo "Detected current boot storage: ${storage_name}"
-	choose_target "${1:-}"
-	choose_uboot
-	choose_filesystem
-	choose_swap
-	calculate_layout
-	check_capacity
-	confirm_install
-
 	esp_mounted=0
 	root_mounted=0
 	pool_created=0
+	secondary_esp_mounted=0
 	install_work=
 	trap cleanup EXIT
 	trap 'exit 1' HUP INT TERM
 
 	prepare_bsdinstall
+	choose_distributions || exit 0
+	choose_partitioning
+	if [ "${filesystem}" = zfs ]; then
+		zfs_vdev=${RK3588_INSTALL_ZFS_VDEV:-stripe}
+		case "${zfs_vdev}" in
+		stripe|mirror|raid10|raidz1|raidz2|raidz3) ;;
+		*) die "invalid ZFS vdev type" ;;
+		esac
+		if [ -z "${RK3588_INSTALL_ZFS_VDEV:-}" ]; then
+			zfs_vdev=$(choose_zfs_vdev) || exit 0
+		fi
+		choose_zfs_disks "${1:-}" || exit 0
+	else
+		choose_target "${1:-}" || exit 0
+		target_disks=${target_disk}
+		choose_swap
+	fi
+	review_mode=initial
+	while :; do
+		if [ "${filesystem}" = zfs ]; then
+			choose_zfs_settings "${review_mode}" || exit 0
+		elif [ "${review_mode}" = edit ]; then
+			choose_target "${1:-}" || exit 0
+			target_disks=${target_disk}
+			choose_swap edit || exit 0
+		fi
+		choose_uboot
+		choose_esp_size || exit 0
+		choose_root_size "${review_mode}"
+		calculate_layout
+		check_capacity
+		preflight_install
+		confirm_install && break
+		review_mode=edit
+	done
 	partition_target
 	mount_target
 	configure_freebsd
@@ -766,7 +1499,7 @@ assert_eq()
 
 selftest()
 {
-	install_work=$(mktemp -d -t rk3588-install-selftest)
+	install_work=$(mktemp -d /tmp/rk3588-install-selftest.XXXXXX)
 	cat > "${install_work}/base.conf" <<'EOF'
 baseline="kept"
 shared="base"
@@ -792,10 +1525,12 @@ EOF
 	FIRMWARE_MIB=16
 	ESP_MIB=256
 	SWAP_MIB=0
+	ROOT_MIB=0
 	calculate_layout
 	assert_eq "${firmware_sectors}" 32728
 	assert_eq "${esp_start}" 32768
 	assert_eq "${root_start}" 557056
+	assert_eq "${secondary_root_start}" 557056
 	assert_eq "${root_partition}" 3
 
 	FIRMWARE_MIB=32
@@ -804,7 +1539,367 @@ EOF
 	assert_eq "${firmware_sectors}" 65496
 	assert_eq "${esp_start}" 65536
 	assert_eq "${root_start}" 1638400
+	assert_eq "${secondary_root_start}" 589824
 	assert_eq "${root_partition}" 4
+	assert_eq "$(minimum_vdev_disks mirror)" 2
+	assert_eq "$(minimum_vdev_disks raidz3)" 5
+	target_disks="nda0 nda1 nda2 nda3"
+	zfs_vdev=raid10
+	validate_vdev_disks
+	if (target_disks="nda0 nda1 nda2"; validate_vdev_disks) \
+	    >/dev/null 2>&1; then
+		die "selftest: odd-disk raid10 must be rejected"
+	fi
+	if (zfs_vdev=raidz3; validate_vdev_disks) \
+	    >/dev/null 2>&1; then
+		die "selftest: four-disk raidz3 must be rejected"
+	fi
+	install_work=$(mktemp -d /tmp/rk3588-install-selftest.XXXXXX)
+	BSDINSTALL_DISTDIR=${install_work}/dist
+	mkdir -p "${BSDINSTALL_DISTDIR}"
+	: > "${BSDINSTALL_DISTDIR}/base.txz"
+	: > "${BSDINSTALL_DISTDIR}/kernel.txz"
+	: > "${BSDINSTALL_DISTDIR}/lib32.txz"
+	RK3588_INSTALL_DISTRIBUTIONS="base kernel lib32"
+	choose_distributions
+	assert_eq "${DISTRIBUTIONS}" "base.txz kernel.txz lib32.txz"
+	RK3588_INSTALL_DISTRIBUTIONS='lib32'
+	choose_distributions
+	assert_eq "${DISTRIBUTIONS}" "base.txz kernel.txz lib32.txz"
+	if selected_has 'base-extra
+kernel' base; then
+		die "selftest: checklist tags must match exactly"
+	fi
+	if (RK3588_INSTALL_DISTRIBUTIONS="missing"; \
+	    choose_distributions) >/dev/null 2>&1; then
+		die "selftest: unavailable optional distribution was accepted"
+	fi
+	unset RK3588_INSTALL_DISTRIBUTIONS
+	(
+		dialog()
+		{
+			printf '%s\n' "$@" > "${install_work}/optional-menu.args"
+			printf 'lib32\n' >&2
+		}
+		choose_distributions
+		assert_eq "${DISTRIBUTIONS}" "base.txz kernel.txz lib32.txz"
+	) || die "selftest: optional-only checklist failed"
+	if grep -E '^base$|^kernel$' "${install_work}/optional-menu.args"; then
+		die "selftest: mandatory distributions appeared in checklist"
+	fi
+	(
+		BSDINSTALL_DISTDIR=${install_work}/mandatory-only
+		mkdir -p "${BSDINSTALL_DISTDIR}"
+		: > "${BSDINSTALL_DISTDIR}/base.txz"
+		: > "${BSDINSTALL_DISTDIR}/kernel.txz"
+		dialog() { die "selftest: no optional archives must skip checklist"; }
+		choose_distributions
+		assert_eq "${DISTRIBUTIONS}" "base.txz kernel.txz"
+	) || die "selftest: mandatory-only distribution selection failed"
+	(
+		filesystem=zfs
+		zfs_vdev=mirror
+		unset target_disk
+		target_disks=
+		identify_source_disks() { source_disks=da0; }
+		sysctl() { printf 'nda1 nda0 da0\n'; }
+		validate_target_disk()
+		{
+			[ "$1" != da0 ] || die "selftest: live root selected"
+		}
+		target_description() { printf 'test-%s\n' "$1"; }
+		dialog() { printf 'nda1\nnda0\n' >&2; }
+		choose_zfs_disks
+		assert_eq "${target_disks}" "nda1 nda0"
+		assert_eq "${target_disk}" nda1
+		unset target_disk
+		target_disks=
+		choose_zfs_disks nda0
+		assert_eq "${target_disk}" nda0
+	) || die "selftest: ZFS disks must be selected once after vdev"
+	(
+		filesystem=zfs
+		zfs_vdev=mirror
+		unset target_disk
+		target_disks=
+		printf '0\n' > "${install_work}/disk-retry-step"
+		: > "${install_work}/disk-retry-errors"
+		identify_source_disks() { source_disks=da0; }
+		sysctl() { printf 'nda1 nda0 da0\n'; }
+		validate_target_disk() { [ "$1" != da0 ]; }
+		target_description() { printf 'test-%s\n' "$1"; }
+		dialog()
+		{
+			case " $* " in
+			*" --checklist "*)
+				step=$(sed -n '1p' "${install_work}/disk-retry-step")
+				step=$((step + 1))
+				printf '%s\n' "${step}" > \
+				    "${install_work}/disk-retry-step"
+				case "${step}" in
+				1) : ;;
+				2) printf 'nda1\n' >&2 ;;
+				3) printf 'nda1\nnda0\n' >&2 ;;
+				*) die "selftest: disk retry loop did not finish" ;;
+				esac ;;
+			*" --msgbox "*)
+				printf 'error\n' >> \
+				    "${install_work}/disk-retry-errors" ;;
+			esac
+		}
+		choose_zfs_disks
+		assert_eq "$(sed -n '1p' "${install_work}/disk-retry-step")" 3
+		assert_eq "$(awk 'END { print NR }' \
+		    "${install_work}/disk-retry-errors")" 2
+		assert_eq "${target_disks}" "nda1 nda0"
+	) || die "selftest: invalid ZFS disk selection must reopen checklist"
+	RK3588_INSTALL_PARTITION_MODE=manual
+	RK3588_INSTALL_FS=ufs
+	choose_partitioning
+	assert_eq "${filesystem}" ufs
+	RK3588_INSTALL_ROOT_MIB=2048
+	choose_root_size
+	assert_eq "${ROOT_MIB}" 2048
+	if (RK3588_INSTALL_ROOT_MIB=512; choose_root_size) \
+	    >/dev/null 2>&1; then
+		die "selftest: undersized manual root must be rejected"
+	fi
+	unset RK3588_INSTALL_PARTITION_MODE RK3588_INSTALL_FS \
+	    RK3588_INSTALL_ROOT_MIB
+	partition_mode=auto-zfs
+	ROOT_MIB=512
+	choose_root_size || die "selftest: guided ZFS root size must succeed"
+	assert_eq "${ROOT_MIB}" 0
+	partition_mode=auto-ufs
+	filesystem=ufs
+	choose_root_size || die "selftest: guided UFS root size must succeed"
+	choose_zfs_disks || die "selftest: UFS must skip ZFS disk selection"
+	replicate_esp || die "selftest: UFS must skip ZFS ESP replication"
+	(
+		filesystem=zfs
+		target_disk=nda1
+		target_disks="nda1 nda0"
+		secondary_esp_mounted=0
+		mount() { :; }
+		cp()
+		{
+			[ "$1" = -R ] ||
+			    die "selftest: FAT ESP copy must not preserve timestamps"
+		}
+		rm() { :; }
+		sync() { :; }
+		umount() { :; }
+		replicate_esp
+		assert_eq "${secondary_esp_mounted}" 0
+	) || die "selftest: ZFS secondary ESP copy failed"
+	ROOT_MIB=0
+	target_disk=nda0
+	root_partition=4
+	ZFS_POOL_NAME=testpool
+	BSDINSTALL_CHROOT=/mnt
+	zfs_ashift=12
+	zfs_compression=lz4
+	zfs_recordsize=128K
+	zpool()
+	{
+		printf '%s\n' "$@" > "${install_work}/zpool.args"
+	}
+	create_zfs_pool
+	assert_eq "$(grep -c '^mirror$' "${install_work}/zpool.args")" 2
+	assert_eq "$(grep -c '^/dev/nda[0-3]p[34]$' \
+	    "${install_work}/zpool.args")" 4
+	grep -q '^ashift=12$' "${install_work}/zpool.args" ||
+	    die "selftest: ZFS ashift was not passed to zpool"
+	(
+		geom() { printf 'ident: TEST123\n'; }
+		assert_eq "$(disk_identity nda1)" TEST123
+	) || die "selftest: native awk disk identity failed"
+	disk_identity()
+	{
+		echo "serial-$1"
+	}
+	target_description()
+	{
+		echo "size-$1"
+	}
+	diskinfo()
+	{
+		printf '%s 512 17179869184 0\n' "$1"
+	}
+	dialog()
+	{
+		printf '%s\n' "$@" > "${install_work}/dialog.args"
+		printf '%s\n' ERASE >&2
+	}
+	storage_name=SPI
+	install_uboot=NO
+	filesystem=zfs
+	partition_mode=auto-zfs
+	SWAP_MIB=0
+	FIRMWARE_MIB=16
+	ESP_MIB=256
+	RK3588_INSTALL_ASSUME_YES=NO
+	confirm_install
+	verify_confirmed_disk nda0
+	(
+		target_disks=nda1
+		target_disk=nda1
+		source_disks=da0
+		dialog() { return 1; }
+		if confirm_install; then
+			die "selftest: Destroy No must return to review"
+		fi
+		dialog() { return 0; }
+		confirm_install
+		verify_confirmed_disk nda1
+	) || die "selftest: single-disk Destroy No/Yes failed"
+	(
+		dialog() { return 1; }
+		if confirm_install; then
+			die "selftest: typed multi-disk erase cancel must return"
+		fi
+	) || die "selftest: multi-disk erase cancel failed"
+	if (disk_identity() { echo changed; }; \
+	    verify_confirmed_disk nda0) >/dev/null 2>&1; then
+		die "selftest: changed disk identity must stop partitioning"
+	fi
+	grep -q '^--inputbox$' "${install_work}/dialog.args" ||
+	    die "selftest: multi-disk erase requires typed confirmation"
+	if (RK3588_INSTALL_ASSUME_YES=YES; confirm_install) \
+	    >/dev/null 2>&1; then
+		die "selftest: unattended multi-disk erase must be rejected"
+	fi
+	unset RK3588_INSTALL_ASSUME_YES
+	SWAP_MIB=512
+	ROOT_MIB=0
+	calculate_layout
+	gpart()
+	{
+		if [ "$1" = show ]; then
+			[ "${2:-}" = -p ] || return 1
+			printf '40 32728 - free\n'
+		else
+			printf '%s\n' "$*" >> "${install_work}/gpart.args"
+		fi
+	}
+	partition_member nda0
+	partition_member nda1
+	assert_eq "$(grep -c -e '-t !b88672e6-80ac-46b0-b8b4-627b87f63119 -l rk3588_firmware' \
+	    "${install_work}/gpart.args")" 2
+	grep -q "add -b ${root_start} -t freebsd-zfs -l freebsd_root nda0" \
+	    "${install_work}/gpart.args" ||
+	    die "selftest: primary root did not follow swap"
+	grep -q "add -b ${secondary_root_start} -t freebsd-zfs -l freebsd_root nda1" \
+	    "${install_work}/gpart.args" ||
+	    die "selftest: secondary root must omit swap"
+	if grep -q 'freebsd-swap.*nda1' "${install_work}/gpart.args"; then
+		die "selftest: secondary ZFS disk must not contain swap"
+	fi
+	(
+		target_disk=nda0
+		target_disks="mmcsd0 nda0 mmcsd1"
+		install_uboot=YES
+		FIRMWARE_UPDATE_BYTES=$((16 * 1024 * 1024))
+		firmware=/tmp/selftest-firmware
+		: > "${install_work}/mmc-writes"
+		: > "${install_work}/mmc-readbacks"
+		install_firmware()
+		{
+			printf '%s\n' "$1" >> "${install_work}/mmc-writes"
+		}
+		cmp()
+		{
+			printf '%s\n' "$*" >> "${install_work}/mmc-readbacks"
+		}
+		for test_member in ${target_disks}; do
+			partition_member "${test_member}"
+		done
+		assert_eq "$(awk '{ print $1 }' "${install_work}/mmc-writes" | tr '\n' ' ')" \
+		    "mmcsd0 mmcsd1 "
+		assert_eq "$(awk 'END { print NR }' "${install_work}/mmc-readbacks")" 2
+		if grep -q '/dev/nda0' "${install_work}/mmc-readbacks"; then
+			die "selftest: NVMe must not receive MMC firmware"
+		fi
+	) || die "selftest: all and only selected MMC members need firmware"
+	(
+		unset RK3588_INSTALL_ZFS_ASHIFT RK3588_INSTALL_ZFS_RECORDSIZE \
+		    RK3588_INSTALL_ZFS_COMPRESSION RK3588_INSTALL_ZFS_VDEV \
+		    RK3588_INSTALL_ZFS_DISKS RK3588_INSTALL_SWAP_MIB
+		printf '0\n' > "${install_work}/hub-step"
+		dialog_menu_select()
+		{
+			case "$1" in
+			"ZFS Configuration")
+				hub_step=$(sed -n '1p' "${install_work}/hub-step")
+				hub_step=$((hub_step + 1))
+				printf '%s\n' "${hub_step}" > \
+				    "${install_work}/hub-step"
+				case "${hub_step}" in
+				1|2) echo Layout ;;
+				3) echo Pool ;;
+				4) echo Sector ;;
+				5) echo Swap ;;
+				6) echo Install ;;
+				*) die "selftest: ZFS hub did not finish" ;;
+				esac
+				;;
+			"ZFS virtual device") echo mirror ;;
+			"ZFS sector alignment") echo 13 ;;
+			*) die "selftest: unexpected ZFS submenu $1" ;;
+			esac
+		}
+		choose_zfs_disks()
+		{
+			if [ ! -f "${install_work}/layout-back" ]; then
+				: > "${install_work}/layout-back"
+				return 1
+			fi
+			target_disks="nda0 nda1"
+		}
+		edit_zfs_pool_name() { ZFS_POOL_NAME=renamedpool; }
+		choose_swap() { SWAP_MIB=512; }
+		zpool() { return 1; }
+		target_disk=nda0
+		ZFS_POOL_NAME=testpool
+		choose_zfs_settings
+		assert_eq "${zfs_vdev}" mirror
+		assert_eq "${target_disks}" "nda0 nda1"
+		assert_eq "${ZFS_POOL_NAME}" renamedpool
+		assert_eq "${zfs_ashift}" 13
+		assert_eq "${SWAP_MIB}" 512
+	) || die "selftest: ZFS review hub failed"
+	(
+		zfs_ashift=13
+		zfs_recordsize=16K
+		zfs_compression=zstd
+		SWAP_MIB=512
+		zfs_vdev=stripe
+		target_disk=nda0
+		target_disks=nda0
+		ZFS_POOL_NAME=testpool
+		dialog_menu_select() { printf 'Install\n'; }
+		zpool() { return 1; }
+		choose_zfs_settings edit
+		assert_eq "${zfs_ashift}:${zfs_recordsize}:${zfs_compression}:${SWAP_MIB}" \
+		    "13:16K:zstd:512"
+	) || die "selftest: returning to ZFS review must preserve settings"
+	if (dialog_menu_select() { return 1; }; \
+	    target_disk=nda0; choose_zfs_settings) >/dev/null 2>&1; then
+		die "selftest: cancelling ZFS hub must stop before erase"
+	fi
+	if [ -t 0 ]; then
+		(
+			dialog()
+			{
+				[ -t 1 ] || die "selftest: nested dialog lost console output"
+				printf 'Install\n' >&2
+			}
+			assert_eq "$(dialog_menu_select "TTY test" Install \
+			    "No disk writes" Install "Show menu")" Install
+		) || die "selftest: nested dialog TTY routing failed"
+	fi
+	find "${install_work}" -depth -delete
+	install_work=
 
 	for disk in mmcsd0 mmcsd12 ada0 da3 nda0 nvd2; do
 		supported_target "${disk}" ||
@@ -838,20 +1933,49 @@ EOF
 	if is_source_disk nda0; then
 		die "selftest: unrelated disk matched live root"
 	fi
-	target_disk=mmcsd0
+	target_disk=nda0
+	target_disks="mmcsd0 nda0 mmcsd1"
 	RK3588_INSTALL_UBOOT=YES
 	choose_uboot
 	assert_eq "${install_uboot}" YES
+	assert_eq "${uboot_disks}" "/dev/mmcsd0 /dev/mmcsd1"
 	RK3588_INSTALL_UBOOT=NO
 	choose_uboot
 	assert_eq "${install_uboot}" NO
 	unset RK3588_INSTALL_UBOOT
-	target_disk=nda0
+	target_disks="nda0 da1 ada0"
 	choose_uboot
 	assert_eq "${install_uboot}" NO
+	assert_eq "${uboot_disks}" ""
 	if (RK3588_INSTALL_UBOOT=YES; choose_uboot) >/dev/null 2>&1; then
-		die "selftest: U-Boot write must be rejected for NVMe"
+		die "selftest: U-Boot write must be rejected without MMC"
 	fi
+	ESP_MIB=256
+	install_uboot=NO
+	choose_esp_size
+	assert_eq "${ESP_MIB}" 256
+	(
+		install_uboot=YES
+		dialog()
+		{
+			for argument in "$@"; do last_argument=${argument}; done
+			assert_eq "${last_argument}" 64
+			printf '64\n' >&2
+		}
+		choose_esp_size
+		assert_eq "${ESP_MIB}" 64
+	) || die "selftest: U-Boot ESP prompt must default to 64 MiB"
+	RK3588_INSTALL_ESP_MIB=48
+	install_uboot=YES
+	choose_esp_size
+	assert_eq "${ESP_MIB}" 48
+	RK3588_INSTALL_ESP_MIB=1024
+	choose_esp_size
+	assert_eq "${ESP_MIB}" 1024
+	if (RK3588_INSTALL_ESP_MIB=47; choose_esp_size) >/dev/null 2>&1; then
+		die "selftest: ESP smaller than 48 MiB must be rejected"
+	fi
+	unset RK3588_INSTALL_ESP_MIB
 	RK3588_INSTALL_RTC=YES
 	RK3588_INSTALL_WATCHDOG=YES
 	choose_rk3588_services
@@ -864,6 +1988,15 @@ EOF
 	assert_eq "${enable_watchdog}" NO
 	unset RK3588_INSTALL_RTC
 	unset RK3588_INSTALL_WATCHDOG
+	(
+		dialog()
+		{
+			printf 'rtc\ndwwdt\n' >&2
+		}
+		choose_rk3588_services
+		assert_eq "${enable_rtc}" YES
+		assert_eq "${enable_watchdog}" YES
+	) || die "selftest: newline-separated services were not selected"
 	echo "rk3588-install selftest passed"
 }
 
