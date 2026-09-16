@@ -464,8 +464,6 @@ Choose NO when boot firmware is provided by SPI or another disk." \
 
 choose_esp_size()
 {
-	[ "${install_uboot}" = YES ] ||
-	    [ -n "${RK3588_INSTALL_ESP_MIB:-}" ] || return 0
 	if [ -n "${RK3588_INSTALL_ESP_MIB:-}" ]; then
 		new_esp=${RK3588_INSTALL_ESP_MIB}
 	else
@@ -1951,22 +1949,21 @@ kernel' base; then
 		die "selftest: U-Boot write must be rejected without MMC"
 	fi
 	ESP_MIB=256
-	install_uboot=NO
-	choose_esp_size
-	assert_eq "${ESP_MIB}" 256
 	(
-		install_uboot=YES
 		dialog()
 		{
 			for argument in "$@"; do last_argument=${argument}; done
 			assert_eq "${last_argument}" 64
 			printf '64\n' >&2
 		}
-		choose_esp_size
-		assert_eq "${ESP_MIB}" 64
-	) || die "selftest: U-Boot ESP prompt must default to 64 MiB"
+		for install_uboot in NO YES; do
+			chosen_esp_mib=
+			choose_esp_size
+			assert_eq "${ESP_MIB}" 64
+		done
+	) || die "selftest: ESP prompt must default to 64 MiB with or without U-Boot"
 	RK3588_INSTALL_ESP_MIB=48
-	install_uboot=YES
+	install_uboot=NO
 	choose_esp_size
 	assert_eq "${ESP_MIB}" 48
 	RK3588_INSTALL_ESP_MIB=1024
