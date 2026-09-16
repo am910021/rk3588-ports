@@ -48,6 +48,7 @@ help()
 	    "show now   Show the target selected for this boot." \
 	    "show next  Show the pending one-shot request (default for bare show)." \
 	    "show watchdog  Show the watchdog state used for this boot." \
+	    "ESP commands mount the configured ESP temporarily when needed." \
 	    "entry     Validate, show or atomically install a boot entry." \
 	    "upgrade  Verify and stage a compatible one-shot firmware update."
 }
@@ -204,7 +205,7 @@ show_entry()
 }
 
 install_entry()
-{
+(
 	source_file=${1:-${ENTRY_TEMPLATE}}
 	read_entry "${source_file}" || die "invalid boot entry: ${source_file}"
 	if [ "${ENTRY_TYPE}" = efi ]; then
@@ -219,16 +220,34 @@ install_entry()
 	trap - EXIT HUP INT TERM
 	sync
 	echo "Installed ${target}."
+)
+
+finish()
+{
+	result=$?
+	trap - EXIT
+	if [ "${ESP_MOUNTED_BY_TOOL:-0}" -eq 1 ]; then
+		sync
+		umount "${ESP}" || result=1
+	fi
+	exit "${result}"
 }
 
 check_esp()
 {
 	[ "$(id -u)" -eq 0 ] || die "must be run as root"
 	[ -d "${ESP}" ] || die "ESP mount point not found: ${ESP}"
-	mount -p | awk -v path="${ESP}" '
-	    $2 == path && $3 == "msdosfs" { found = 1 }
-	    END { exit !found }
-	' || die "not a mounted msdosfs ESP: ${ESP}"
+	mounted_fs=$(mount -p | awk -v path="${ESP}" \
+	    '$2 == path { print $3; exit }')
+	case "${mounted_fs}" in
+	msdosfs) return ;;
+	'') mount "${ESP}" || die "cannot mount ESP: ${ESP}" ;;
+	*) die "not an msdosfs ESP: ${ESP}" ;;
+	esac
+	ESP_MOUNTED_BY_TOOL=1
+	mounted_fs=$(mount -p | awk -v path="${ESP}" \
+	    '$2 == path { print $3; exit }')
+	[ "${mounted_fs}" = msdosfs ] || die "not an msdosfs ESP: ${ESP}"
 }
 
 load_firmware_identity()
@@ -287,7 +306,7 @@ verify_firmware()
 }
 
 stage_firmware()
-{
+(
 	image=$1
 	metadata=$(verify_firmware "${image}")
 	digest=$(printf '%s\n' "${metadata}" | awk -F= '$1 == "sha256" { print $2 }')
@@ -315,10 +334,10 @@ stage_firmware()
 	    "Staged ${payload}" \
 	    "Staged one-shot request ${request}" \
 	    "Reboot to update ${FIRMWARE_STORAGE}; do not remove power during the U-Boot update."
-}
+)
 
 write_request()
-{
+(
 	request=${ESP}/${REQUEST_NAME}
 	temporary=$(mktemp "${request}.XXXXXX") || die "cannot create request"
 	trap 'rm -f "${temporary}"' EXIT HUP INT TERM
@@ -341,7 +360,7 @@ write_request()
 	trap - EXIT HUP INT TERM
 	sync
 	echo "Wrote ${request}; settings take effect once at next boot."
-}
+)
 
 print_targets()
 {
@@ -479,6 +498,9 @@ fi
 command=${1:-}
 [ -n "${command}" ] || usage
 shift
+ESP_MOUNTED_BY_TOOL=0
+trap 'finish' EXIT
+trap 'exit 1' HUP INT TERM
 
 case "${command}" in
 help|-h|--help)
