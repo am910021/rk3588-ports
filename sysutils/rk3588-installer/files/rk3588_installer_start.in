@@ -1,0 +1,29 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Copyright (c) 2026 Fang, Wei-Xiang (Yuri) <am910021@gmail.com>
+#
+
+# PROVIDE: rk3588_installer_start
+# REQUIRE: powerd
+# BEFORE: LOGIN
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name="rk3588_installer_start"
+desc="Start the RK3588 FreeBSD installer welcome menu"
+rcvar="${name}_enable"
+start_cmd="${name}_start"
+
+rk3588_installer_start_start()
+{
+	echo
+	/usr/libexec/bsdinstall/runconsoles \
+	    %%PREFIX%%/libexec/rk3588-installer-start %
+}
+
+load_rc_config "${name}"
+: ${rk3588_installer_start_enable:="NO"}
+run_rc_command "$1"
