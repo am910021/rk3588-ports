@@ -26,6 +26,16 @@ is_uint()
 	esac
 }
 
+random_pool_suffix()
+{
+	od -An -N6 -tu1 /dev/urandom | awk '
+	    BEGIN { chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" }
+	    { for (i = 1; i <= NF; i++)
+	        printf "%s", substr(chars, ($i % 36) + 1, 1) }
+	    END { print "" }
+	'
+}
+
 selected_has()
 {
 	printf '%s\n' "$1" | awk -v wanted="$2" '
@@ -1449,6 +1459,7 @@ install_system()
 	choose_distributions || exit 0
 	choose_partitioning
 	if [ "${filesystem}" = zfs ]; then
+		ZFS_POOL_NAME=${ZFS_POOL_NAME}_$(random_pool_suffix)
 		zfs_vdev=${RK3588_INSTALL_ZFS_VDEV:-stripe}
 		case "${zfs_vdev}" in
 		stripe|mirror|raid10|raidz1|raidz2|raidz3) ;;
@@ -1497,6 +1508,15 @@ assert_eq()
 
 selftest()
 {
+	random_suffix=$(random_pool_suffix)
+	case "${random_suffix}" in
+	??????) ;;
+	*) die "selftest: random ZFS pool suffix must be six characters" ;;
+	esac
+	case "${random_suffix}" in
+	*[!A-Z0-9]*) die "selftest: random ZFS pool suffix is not uppercase alphanumeric" ;;
+	esac
+
 	install_work=$(mktemp -d /tmp/rk3588-install-selftest.XXXXXX)
 	cat > "${install_work}/base.conf" <<'EOF'
 baseline="kept"
