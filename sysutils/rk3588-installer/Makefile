@@ -1,5 +1,5 @@
 PORTNAME=	rk3588-installer
-DISTVERSION=	0.6.15
+DISTVERSION=	0.6.16
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -11,21 +11,31 @@ DISTFILES=
 NO_ARCH=	yes
 NO_BUILD=	yes
 
-SUB_FILES=	rk3588-install
+SUB_FILES=	rk3588-install rk3588-installer-start rc.local.live
 
 PLIST_FILES=	sbin/rk3588-install \
+		libexec/rk3588-installer-start \
 		share/rk3588-installer/rc.conf.base \
-		share/rk3588-installer/loader.conf.base
+		share/rk3588-installer/loader.conf.base \
+		share/rk3588-installer/rc.local.live
 
 do-install:
+	${MKDIR} ${STAGEDIR}${PREFIX}/libexec
 	${INSTALL_SCRIPT} ${WRKDIR}/rk3588-install \
 	    ${STAGEDIR}${PREFIX}/sbin/rk3588-install
+	${INSTALL_SCRIPT} ${WRKDIR}/rk3588-installer-start \
+	    ${STAGEDIR}${PREFIX}/libexec/rk3588-installer-start
 	${MKDIR} ${STAGEDIR}${PREFIX}/share/rk3588-installer
 	${INSTALL_DATA} ${FILESDIR}/rc.conf.base ${FILESDIR}/loader.conf.base \
+	    ${STAGEDIR}${PREFIX}/share/rk3588-installer
+	${INSTALL_DATA} ${WRKDIR}/rc.local.live \
 	    ${STAGEDIR}${PREFIX}/share/rk3588-installer
 
 do-test:
 	${SH} -n ${WRKDIR}/rk3588-install
 	${SH} ${WRKDIR}/rk3588-install selftest
+	${SH} -n ${WRKDIR}/rk3588-installer-start
+	${SH} ${WRKDIR}/rk3588-installer-start selftest
+	${SH} -n ${WRKDIR}/rc.local.live
 
 .include <bsd.port.mk>

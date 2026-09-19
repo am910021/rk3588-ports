@@ -1,0 +1,83 @@
+#!/bin/sh
+#-
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Based on FreeBSD usr.sbin/bsdinstall/startbsdinstall.
+# Copyright (c) 2022 Jessica Clarke <jrtc27@FreeBSD.org>
+# Copyright (c) 2023 Pierre Pronchery <pierre@freebsdfoundation.org>
+# Copyright (c) 2026 Fang, Wei-Xiang (Yuri) <am910021@gmail.com>
+#
+
+: ${BSDDIALOG_OK=0}
+: ${BSDDIALOG_CANCEL=1}
+: ${BSDDIALOG_EXTRA=3}
+: ${BSDDIALOG_ESC=5}
+
+action_for_status()
+{
+	case "$1" in
+	${BSDDIALOG_OK}) echo install ;;
+	${BSDDIALOG_CANCEL}|${BSDDIALOG_ESC}) echo live ;;
+	${BSDDIALOG_EXTRA}) echo shell ;;
+	*) return 1 ;;
+	esac
+}
+
+selftest()
+{
+	[ "$(action_for_status "${BSDDIALOG_OK}")" = install ] &&
+	    [ "$(action_for_status "${BSDDIALOG_CANCEL}")" = live ] &&
+	    [ "$(action_for_status "${BSDDIALOG_EXTRA}")" = shell ] &&
+	    [ "$(action_for_status "${BSDDIALOG_ESC}")" = live ] &&
+	    ! action_for_status 255 >/dev/null 2>&1 || exit 1
+	echo "rk3588-installer-start selftest passed"
+}
+
+if [ "${1:-}" = selftest ]; then
+	selftest
+	exit 0
+fi
+
+kbdcontrol -d >/dev/null 2>&1
+if [ $? -eq 0 ]; then
+	TERM=xterm
+	kbdcontrol -f 62 '' >/dev/null 2>&1
+	kbdcontrol -f 63 '' >/dev/null 2>&1
+else
+	echo
+	echo "Welcome to FreeBSD on RK3588!"
+	echo
+	echo "Please choose the appropriate terminal type."
+	echo "Common console types: ansi, vt100, xterm"
+	echo
+	echo -n "Console type [vt100]: "
+	read TERM
+	TERM=${TERM:-vt100}
+fi
+export TERM
+resizewin -z
+
+while :; do
+	bsddialog --backtitle "RK3588 FreeBSD Installer" --title "Welcome" \
+	    --extra-button --extra-label "Shell" --ok-label "Install" \
+	    --cancel-label "Live System" --yesno \
+	    "Welcome to FreeBSD! Would you like to begin an installation or use the live system?" \
+	    0 0
+	status=$?
+	action=$(action_for_status "${status}") || exit 1
+	case "${action}" in
+	install)
+		trap true INT
+		%%PREFIX%%/sbin/rk3588-install
+		trap - INT
+		;;
+	live)
+		exit 0
+		;;
+	shell)
+		clear
+		echo "When finished, type 'exit' to return to the installer."
+		/bin/sh
+		;;
+	esac
+done
