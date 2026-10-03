@@ -8,6 +8,9 @@
 set -eu
 
 ESP=/boot/efi
+ESP_EXPLICIT=0
+ESP_DEVICE=
+ESP_TEMPORARY=0
 ENTRY_NAME=uboot-boot-entry.conf
 ENTRY_TEMPLATE=${RK3588_ENTRY_TEMPLATE:-%%DATADIR%%/uboot-boot-entry.conf}
 REQUEST_NAME=uboot-env.request
@@ -26,16 +29,18 @@ die()
 help()
 {
 	printf '%s\n' \
-	    "usage: ${0##*/} [-e esp-mount] show [list|next|now|watchdog]" \
-	    "       ${0##*/} [-e esp-mount] clear" \
-	    "       ${0##*/} [-e esp-mount] set name=value [...]" \
-	    "       ${0##*/} [-e esp-mount] watchdog off|on 60" \
-	    "       ${0##*/} [-e esp-mount] entry show" \
-	    "       ${0##*/} [-e esp-mount] entry install [entry-file]" \
-	    "       ${0##*/} [-e esp-mount] upgrade firmware-update.bin" \
-	    "       ${0##*/} [-e esp-mount] upgrade verify firmware-update.bin" \
-	    "       ${0##*/} [-e esp-mount] upgrade show|clear" \
+	    "usage: ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] show [list|next|now|watchdog]" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] clear" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] set name=value [...]" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] watchdog off|on 60" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] entry show" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] entry install [entry-file]" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade firmware-update.bin" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade verify firmware-update.bin" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade show|clear" \
 	    "" \
+	    "-d /dev/provider  Select a GPT ESP explicitly (required if ambiguous)." \
+	    "-e esp-mount      Use an explicit mount point, including installer mounts." \
 	    "Settings:" \
 	    "  freebsd_default_boot  auto or mmcN:P, usbN:P, nvmeN:P, scsiN:P" \
 	    "  bootmenu_title        1-80 printable ASCII characters" \
@@ -48,7 +53,8 @@ help()
 	    "show now   Show the target selected for this boot." \
 	    "show next  Show the pending one-shot request (default for bare show)." \
 	    "show watchdog  Show the watchdog state used for this boot." \
-	    "ESP commands mount the configured ESP temporarily when needed." \
+	    "ESP commands prefer the current EFI loader ESP; fstab is never used." \
+	    "Automatic mounts use a private temporary directory and are unmounted on exit." \
 	    "entry     Validate, show or atomically install a boot entry." \
 	    "upgrade  Verify and stage a compatible one-shot firmware update."
 }
@@ -133,9 +139,9 @@ valid_entry_partition()
 
 read_entry()
 {
-	entry_file=$1
-	[ -f "${entry_file}" ] || return 1
-	entry_size=$(wc -c < "${entry_file}") || return 1
+	entry_input=$1
+	[ -f "${entry_input}" ] || return 1
+	entry_size=$(wc -c < "${entry_input}") || return 1
 	[ "${entry_size}" -gt 0 ] && [ "${entry_size}" -le 1024 ] || return 1
 
 	ENTRY_FORMAT=
@@ -185,7 +191,7 @@ read_entry()
 			;;
 		*) return 1 ;;
 		esac
-	done < "${entry_file}"
+	done < "${entry_input}"
 
 	[ "${have_entry_format}" -eq 1 ] && [ "${ENTRY_FORMAT}" = 1 ] &&
 	    [ "${have_entry_name}" -eq 1 ] && valid_entry_name "${ENTRY_MENU_NAME}" &&
@@ -228,22 +234,143 @@ finish()
 	trap - EXIT
 	if [ "${ESP_MOUNTED_BY_TOOL:-0}" -eq 1 ]; then
 		sync
-		umount "${ESP}" || result=1
+		if ! umount "${ESP}"; then
+			exit 1
+		fi
+	fi
+	if [ "${ESP_TEMPORARY:-0}" -eq 1 ]; then
+		rmdir "${ESP}" || result=1
 	fi
 	exit "${result}"
 }
 
+# Output: GEOM, partition provider, GPT type, partition UUID (one per line).
+partition_records()
+{
+	gpart list | awk '
+	    function emit() {
+	        if (provider != "" && type != "")
+	            print disk, provider, type, uuid
+	        provider=type=uuid=""
+	    }
+	    /^Geom name:/ { emit(); disk=$3; active=0 }
+	    /^Providers:/ { active=1 }
+	    /^Consumers:/ { emit(); active=0 }
+	    active && /^[0-9]+\. Name:/ { emit(); provider=$3 }
+	    active && $1 == "type:" { type=$2 }
+	    active && $1 == "rawuuid:" { uuid=$2 }
+	    END { emit() }
+	'
+}
+
+# Resolve a device/label to a provider present in the captured GPT metadata.
+resolve_provider()
+(
+	provider=${1#/dev/}
+	for depth in 1 2 3 4 5 6 7 8; do
+		if printf '%s\n' "${PARTITIONS}" |
+		    awk -v name="${provider}" '$2 == name { found=1 } END { exit !found }'; then
+			echo "${provider}"
+			return
+		fi
+		provider=$(printf '%s\n' "${LABELS}" |
+		    awk -v name="${provider}" '$1 == name { print $3; exit }')
+		[ -n "${provider}" ] || return 1
+	done
+	return 1
+)
+
+# An explicit device must itself be a GPT ESP, not just a FAT filesystem.
+validate_esp_device()
+{
+	provider=$(resolve_provider "$1") || return 1
+	printf '%s\n' "${PARTITIONS}" |
+	    awk -v name="${provider}" '$2 == name && $3 == "efi" { found=1 }
+	        END { exit !found }' || return 1
+	echo "/dev/${provider}"
+}
+
+discover_esp()
+(
+	loader_device=$(efivar -p -u -N -n \
+	    cfee69ad-a0de-47a9-93a8-f63106f8ae99-LoaderDev 2>/dev/null || true)
+	if [ -n "${loader_device}" ]; then
+		# LoaderDev is a volatile FreeBSD EFI-loader variable, not BootOrder.
+		# Match the GPT UUID, never U-Boot/loader/kernel device unit numbers.
+		boot_uuid=$(printf '%s\n' "${loader_device}" | awk -F '/HD\\(' '
+		    NF == 2 {
+		        n=split($2, fields, ",")
+		        if (n == 5 && fields[2] == "GPT") print tolower(fields[3])
+		    }')
+		[ -n "${boot_uuid}" ] || return 1
+		printf '%s\n' "${boot_uuid}" | grep -Eq \
+		    '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || return 1
+		boot_provider=$(validate_esp_device "/dev/gptid/${boot_uuid}") || return 1
+		printf '%s\n' "${PARTITIONS}" | awk -v name="${boot_provider#/dev/}" \
+		    -v uuid="${boot_uuid}" '$2 == name && tolower($4) == uuid { found=1 }
+		        END { exit !found }' || return 1
+		echo "${boot_provider}"
+		return
+	fi
+	root_source=$(mount -p | awk '$2 == "/" { print $1; exit }')
+	root_fs=$(mount -p | awk '$2 == "/" { print $3; exit }')
+	case "${root_fs}" in
+	zfs)
+		root_paths=$(zpool status -LP "${root_source%%/*}" |
+		    awk '$1 ~ /^\/dev\// { print $1 }') || return 1
+		;;
+	ufs) root_paths=${root_source} ;;
+	*) return 1 ;;
+	esac
+	candidates=
+	for root_path in ${root_paths}; do
+		root_provider=$(resolve_provider "${root_path}") || continue
+		root_disk=$(printf '%s\n' "${PARTITIONS}" |
+		    awk -v name="${root_provider}" '$2 == name { print $1; exit }')
+		candidates="${candidates}
+$(printf '%s\n' "${PARTITIONS}" |
+	    awk -v disk="${root_disk}" '$1 == disk && $3 == "efi" { print "/dev/" $2 }')"
+	done
+	candidates=$(printf '%s\n' "${candidates}" | awk 'NF' | sort -u)
+	[ "$(printf '%s\n' "${candidates}" | awk 'NF { n++ } END { print n+0 }')" -eq 1 ] ||
+	    return 1
+	printf '%s\n' "${candidates}"
+)
+
 check_esp()
 {
 	[ "$(id -u)" -eq 0 ] || die "must be run as root"
+	PARTITIONS=$(partition_records) || die "cannot read GPT partition metadata"
+	LABELS=$(geom label status -s) || die "cannot read GEOM labels"
+	if [ "${ESP_EXPLICIT}" -eq 0 ]; then
+		ESP=$(mktemp -d /tmp/rk3588-uboot-esp.XXXXXX) || die "cannot create ESP mount point"
+		ESP_TEMPORARY=1
+	fi
 	[ -d "${ESP}" ] || die "ESP mount point not found: ${ESP}"
 	mounted_fs=$(mount -p | awk -v path="${ESP}" \
 	    '$2 == path { print $3; exit }')
 	case "${mounted_fs}" in
-	msdosfs) return ;;
-	'') mount "${ESP}" || die "cannot mount ESP: ${ESP}" ;;
+	msdosfs)
+		mounted_device=$(mount -p | awk -v path="${ESP}" '$2 == path { print $1; exit }')
+		mounted_device=$(validate_esp_device "${mounted_device}") ||
+		    die "mounted filesystem is not a GPT ESP: ${ESP}"
+		if [ -n "${ESP_DEVICE}" ]; then
+			selected_device=$(validate_esp_device "${ESP_DEVICE}") || die "not a GPT ESP: ${ESP_DEVICE}"
+			[ "${selected_device}" = "${mounted_device}" ] || die "mounted ESP does not match -d"
+		fi
+		return
+		;;
+	'') ;;
 	*) die "not an msdosfs ESP: ${ESP}" ;;
 	esac
+	if [ -n "${ESP_DEVICE}" ]; then
+		selected_device=${ESP_DEVICE}
+		ESP_DEVICE=$(validate_esp_device "${selected_device}") || die "not a GPT ESP: ${selected_device}"
+	else
+		ESP_DEVICE=$(discover_esp) ||
+	    die "cannot identify boot ESP uniquely; specify -d /dev/ESP-provider"
+	fi
+	mount -t msdosfs "${ESP_DEVICE}" "${ESP}" || die "cannot mount ESP device: ${ESP_DEVICE}"
 	ESP_MOUNTED_BY_TOOL=1
 	mounted_fs=$(mount -p | awk -v path="${ESP}" \
 	    '$2 == path { print $3; exit }')
@@ -413,8 +540,101 @@ show_watchdog()
 	esac
 }
 
+self_test_esp()
+(
+	gpart()
+	{
+		printf '%s\n' 'Geom name: da0' 'Providers:' '1. Name: da0p2' \
+		    'rawuuid: test-esp' 'type: efi' '2. Name: da0p3' \
+		    'rawuuid: test-root' 'type: freebsd-ufs' 'Consumers:' '1. Name: da0'
+	}
+	[ "$(partition_records)" = 'da0 da0p2 efi test-esp
+da0 da0p3 freebsd-ufs test-root' ]
+	# Synthetic GEOM data: root disk ESP, another disk ESP, and a non-ESP FAT.
+	PARTITIONS='diskid/DISK-ROOT diskid/DISK-ROOTp2 efi 11111111-2222-3333-4444-555555555555
+diskid/DISK-ROOT diskid/DISK-ROOTp3 freebsd-zfs root-data
+da1 da1p2 efi other-esp
+da1 da1p3 freebsd-zfs other-data
+da2 da2p1 ms-basic-data not-esp'
+	LABELS='gptid/11111111-2222-3333-4444-555555555555 N/A diskid/DISK-ROOTp2
+gptid/root-data N/A diskid/DISK-ROOTp3
+gptid/root-esp N/A diskid/DISK-ROOTp2'
+	ROOT_FS=zfs
+	ROOT_SOURCE=pool/ROOT/default
+	ROOT_PATHS=/dev/gptid/root-data
+	LOADER_DEVICE=
+	efivar() { printf '%s\n' "${LOADER_DEVICE}"; }
+	partition_records() { printf '%s\n' "${PARTITIONS}"; }
+	geom() { printf '%s\n' "${LABELS}"; }
+	zpool() { printf '%s ONLINE\n' ${ROOT_PATHS}; }
+	id() { echo 0; }
+	mount()
+	{
+		case "$1" in
+		-p)
+			printf '%s / %s rw 0 0\n' "${ROOT_SOURCE}" "${ROOT_FS}"
+			[ "${TEST_MOUNTED:-0}" -eq 0 ] ||
+			    printf '/dev/gptid/root-esp %s msdosfs rw 0 0\n' "${ESP}"
+			;;
+		-t)
+			[ "$#" -eq 4 ] && [ "$2" = msdosfs ] &&
+			    [ "$3" = /dev/diskid/DISK-ROOTp2 ] && [ "$4" = "${ESP}" ] ||
+			    die "self-test: wrong device or fstab-dependent mount"
+			TEST_MOUNTED=1
+			;;
+		*) die "self-test: fstab-dependent mount" ;;
+		esac
+	}
+	[ "$(discover_esp)" = /dev/diskid/DISK-ROOTp2 ]
+	ROOT_PATHS='/dev/gptid/root-data /dev/da1p3'
+	! discover_esp
+	LOADER_DEVICE='/NVMe(0x1,00)/HD(2,GPT,11111111-2222-3333-4444-555555555555,0x8000,0x20000)'
+	[ "$(discover_esp)" = /dev/diskid/DISK-ROOTp2 ]
+	LOADER_DEVICE='/HD(2,GPT,aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,0x8000,0x20000)'
+	! discover_esp
+	LOADER_DEVICE=malformed
+	! discover_esp
+	LOADER_DEVICE=
+	ROOT_PATHS=/dev/unknown
+	! discover_esp
+	ROOT_FS=ufs
+	ROOT_SOURCE=/dev/gptid/root-data
+	[ "$(discover_esp)" = /dev/diskid/DISK-ROOTp2 ]
+	[ "$(validate_esp_device /dev/gptid/root-esp)" = /dev/diskid/DISK-ROOTp2 ]
+	! validate_esp_device /dev/da2p1
+	! validate_esp_device /dev/unknown
+	(
+		ESP_EXPLICIT=0
+		ESP_DEVICE=
+		ESP_MOUNTED_BY_TOOL=0
+		ESP_TEMPORARY=0
+		umount() { [ "$1" = "${ESP}" ]; }
+		trap finish EXIT
+		check_esp
+		[ "${ESP_TEMPORARY}:${ESP_MOUNTED_BY_TOOL}:${TEST_MOUNTED}" = 1:1:1 ]
+	)
+	(
+		ESP=/tmp
+		ESP_EXPLICIT=1
+		ESP_DEVICE=/dev/gptid/root-esp
+		TEST_MOUNTED=1
+		check_esp
+	)
+	if (
+		ESP=/tmp
+		ESP_EXPLICIT=1
+		ESP_DEVICE=/dev/da1p2
+		TEST_MOUNTED=1
+		check_esp
+	) >/dev/null 2>&1; then
+		die "self-test: mismatched mounted ESP accepted"
+	fi
+	echo "${0##*/}: ESP self-test passed"
+)
+
 self_test()
 {
+	self_test_esp
 	EXPECTED_COMPAT=G98:SPI:16M
 	UPDATE_SIZE=16252928
 	FIRMWARE_STORAGE=SPI
@@ -457,6 +677,7 @@ self_test()
 	help | grep -q freebsd_default_boot
 	print_targets 'mmc0:2,usb0:2' usb0:2 | grep -q 'usb0:2 (current)'
 	read_entry "${ENTRY_TEMPLATE}"
+	[ "${entry_file}" != "${ENTRY_TEMPLATE}" ] || die "self-test: template became test output"
 	[ "${ENTRY_MENU_NAME}:${ENTRY_TYPE}:${ENTRY_PATH}:${ENTRY_PARTITION}" = \
 	    'FreeBSD:efi:/EFI/FreeBSD/loader.efi:self' ]
 	printf '%s\n' 'format=1' 'name=Armbian' 'type=extlinux' \
@@ -483,17 +704,24 @@ self_test()
 	self_test
 	exit
 }
+[ "${1:-}" != self-test-esp ] || {
+	self_test_esp
+	exit
+}
 
 [ "$#" -gt 0 ] || {
 	help
 	exit
 }
 
-if [ "${1:-}" = -e ]; then
+while [ "${1:-}" = -e ] || [ "${1:-}" = -d ]; do
 	[ "$#" -ge 3 ] || usage
-	ESP=${2%/}
+	case "$1" in
+	-e) ESP=${2%/}; ESP_EXPLICIT=1 ;;
+	-d) ESP_DEVICE=$2; case "${ESP_DEVICE}" in /dev/*) ;; *) usage ;; esac ;;
+	esac
 	shift 2
-fi
+done
 [ -n "${ESP}" ] || usage
 command=${1:-}
 [ -n "${command}" ] || usage
