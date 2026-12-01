@@ -148,6 +148,15 @@ provider_paths_to_disks()
 
 source_provider_disks()
 {
+	case "$1" in
+	/dev/md*)
+		unit=${1#/dev/md}
+		if is_uint "${unit}"; then
+			printf '%s\n' "md${unit}"
+			return
+		fi
+		;;
+	esac
 	if disk=$(provider_disk "$1" 2>/dev/null); then
 		echo "${disk}"
 		return
@@ -1933,6 +1942,10 @@ kernel' base; then
 			die "selftest: ${disk} must not be supported"
 		fi
 	done
+	assert_eq "$(source_provider_disks /dev/md0)" md0
+	if supported_target md0; then
+		die "selftest: RAM disk must not be an installation target"
+	fi
 	assert_eq "$(provider_disk_name nda0p3)" nda0
 	assert_eq "$(provider_paths_to_disks /dev/nda0p3 /dev/nda1p4 \
 	    /dev/nda0p3)" "nda0 nda1"
