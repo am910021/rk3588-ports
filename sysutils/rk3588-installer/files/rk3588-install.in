@@ -513,8 +513,113 @@ choose_esp_size()
 	chosen_esp_mib=${new_esp}
 }
 
+# The builder embeds trusted hashes and a default URL in the live image.
+read_netinstall()
+{
+	netinstall_manifest=${PAYLOAD}/netinstall.sha256
+	netinstall_url=
+	[ -f "${netinstall_manifest}" ] || return 0
+	IFS= read -r netinstall_url < "${PAYLOAD}/netinstall.url" ||
+	    die "cannot read the default NETINSTALL URL"
+	awk '
+	    NF != 2 || length($1) != 64 || $1 ~ /[^a-f0-9]/ { exit 1 }
+	    $2 !~ /^(dist\/(base|kernel)\.txz|(pkg|files)\/[A-Za-z0-9_.+-]+\.pkg)$/ { exit 1 }
+	    seen[$2]++ { exit 1 }
+	    END {
+	        if (!seen["dist/base.txz"] || !seen["dist/kernel.txz"] ||
+	            !seen["pkg/pkg.pkg"] || !seen["pkg/uboot-tools.pkg"]) exit 1
+	    }
+	' "${netinstall_manifest}" || die "invalid NETINSTALL manifest"
+}
+
+valid_netinstall_url()
+{
+	case "$1" in
+	*[[:space:]]*) return 1 ;;
+	http://[!/]*|https://[!/]*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+choose_netinstall_url()
+{
+	[ -f "${netinstall_manifest}" ] || return 0
+	if [ -n "${RK3588_INSTALL_URL:-}" ]; then
+		netinstall_url=${RK3588_INSTALL_URL%/}
+		valid_netinstall_url "${netinstall_url}" ||
+		    die "RK3588_INSTALL_URL must be an HTTP(S) payload directory"
+		return
+	fi
+	while :; do
+		exec 3>&1
+		if source_url=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Network Installation Source" --inputbox \
+		    "Enter the HTTP or HTTPS URL for the installation files:" \
+		    0 0 "${netinstall_url}" 2>&1 1>&3); then
+			exec 3>&-
+		else
+			exec 3>&-
+			return 1
+		fi
+		netinstall_url=${source_url%/}
+		valid_netinstall_url "${netinstall_url}" && return 0
+		dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Invalid Installation Source" --msgbox \
+		    "Enter an HTTP or HTTPS URL without spaces." 0 0
+	done
+}
+
+fetch_netinstall_file()
+(
+	path=$1
+	scratch=$2
+	expected=$(awk -v path="${path}" '$2 == path { print $1 }' "${netinstall_manifest}")
+	[ -n "${expected}" ] || die "missing NETINSTALL entry: ${path}"
+	echo "Fetching ${path}"
+	fetch -T 30 -o "${scratch}" "${netinstall_url}/${path}" ||
+	    die "cannot download ${path}"
+	[ "$(sha256 -q "${scratch}")" = "${expected}" ] ||
+	    die "SHA-256 mismatch: ${path}"
+)
+
+install_network_distributions()
+{
+	netinstall_work=$(mktemp -d "${BSDINSTALL_CHROOT}/.rk3588-netinstall.XXXXXX")
+	for archive in ${DISTRIBUTIONS}; do
+		fetch_netinstall_file "dist/${archive}" "${netinstall_work}/set.txz"
+		tar -xpf "${netinstall_work}/set.txz" -C "${BSDINSTALL_CHROOT}"
+		: > "${netinstall_work}/set.txz"
+	done
+}
+
+install_network_packages()
+{
+	while read -r digest path; do
+		case "${path}" in pkg/*|files/*) ;; *) continue ;; esac
+		fetch_netinstall_file "${path}" "${netinstall_work}/payload.pkg"
+		case "${path}" in
+		pkg/*)
+			ASSUME_ALWAYS_YES=yes /usr/local/sbin/pkg \
+			    -r "${BSDINSTALL_CHROOT}" -o REPO_AUTOUPDATE=false \
+			    add "${netinstall_work}/payload.pkg"
+			;;
+		files/*)
+			tar --exclude '+*' -xpf "${netinstall_work}/payload.pkg" \
+			    -C "${BSDINSTALL_CHROOT}"
+			;;
+		esac
+	done < "${netinstall_manifest}"
+}
+
 choose_distributions()
 {
+	if [ -n "${netinstall_url:-}" ]; then
+		[ -z "${RK3588_INSTALL_DISTRIBUTIONS:-}" ] ||
+		    die "NETINSTALL supplies only base and kernel"
+		DISTRIBUTIONS="base.txz kernel.txz"
+		export DISTRIBUTIONS
+		return
+	fi
 	[ -f "${BSDINSTALL_DISTDIR}/base.txz" ] &&
 	    [ -f "${BSDINSTALL_DISTDIR}/kernel.txz" ] ||
 	    die "offline base.txz and kernel.txz are required"
@@ -983,8 +1088,15 @@ preflight_install()
 	done
 	[ -x /usr/local/sbin/pkg ] ||
 	    die "live image is missing the prebuilt pkg package"
-	[ -f "${PAYLOAD}/uboot-tools.pkg" ] ||
-	    die "missing offline rk3588-uboot-tools package"
+	if [ -n "${netinstall_url:-}" ]; then
+		while read -r digest path; do
+			fetch -T 10 -s "${netinstall_url}/${path}" >/dev/null ||
+			    die "cannot reach ${path} at ${netinstall_url}; configure networking first"
+		done < "${netinstall_manifest}"
+	else
+		[ -f "${PAYLOAD}/uboot-tools.pkg" ] ||
+		    die "missing offline rk3588-uboot-tools package"
+	fi
 	if [ "${filesystem}" = zfs ] &&
 	    zpool list -H -o name "${ZFS_POOL_NAME}" >/dev/null 2>&1; then
 		die "ZFS pool ${ZFS_POOL_NAME} is already imported"
@@ -996,7 +1108,7 @@ preflight_install()
 		    "${FIRMWARE_UPDATE_BYTES}" ] ||
 		    die "firmware-update.bin has an unexpected size"
 	fi
-	bsdinstall checksum
+	[ -n "${netinstall_url:-}" ] || bsdinstall checksum
 }
 
 install_firmware()
@@ -1297,27 +1409,31 @@ configure_target()
 	[ -x /usr/local/sbin/pkg ] ||
 	    die "live image is missing the prebuilt pkg package"
 
-	# Install every registered package supplied by the board image, offline.
-	set -- "${PAYLOAD}"/*.pkg
-	if [ -e "$1" ] || [ -L "$1" ]; then
-		for payload_pkg in "$@"; do
-			[ -f "${payload_pkg}" ] ||
-			    die "invalid package payload: ${payload_pkg}"
-		done
-		ASSUME_ALWAYS_YES=yes /usr/local/sbin/pkg \
-		    -r "${BSDINSTALL_CHROOT}" -o REPO_AUTOUPDATE=false \
-		    add "$@"
-	fi
+	if [ -n "${netinstall_url:-}" ]; then
+		install_network_packages
+	else
+		# Install every registered package supplied by the board image, offline.
+		set -- "${PAYLOAD}"/*.pkg
+		if [ -e "$1" ] || [ -L "$1" ]; then
+			for payload_pkg in "$@"; do
+				[ -f "${payload_pkg}" ] ||
+				    die "invalid package payload: ${payload_pkg}"
+			done
+			ASSUME_ALWAYS_YES=yes /usr/local/sbin/pkg \
+			    -r "${BSDINSTALL_CHROOT}" -o REPO_AUTOUPDATE=false \
+			    add "$@"
+		fi
 
-	# Extract files-only board packages without registering them.
-	set -- "${PAYLOAD}/non-registered"/*.pkg
-	if [ -e "$1" ] || [ -L "$1" ]; then
-		for payload_pkg in "$@"; do
-			[ -f "${payload_pkg}" ] ||
-			    die "invalid non-registered payload: ${payload_pkg}"
-			tar --exclude '+*' -xpf "${payload_pkg}" \
-			    -C "${BSDINSTALL_CHROOT}"
-		done
+		# Extract files-only board packages without registering them.
+		set -- "${PAYLOAD}/non-registered"/*.pkg
+		if [ -e "$1" ] || [ -L "$1" ]; then
+			for payload_pkg in "$@"; do
+				[ -f "${payload_pkg}" ] ||
+				    die "invalid non-registered payload: ${payload_pkg}"
+				tar --exclude '+*' -xpf "${payload_pkg}" \
+				    -C "${BSDINSTALL_CHROOT}"
+			done
+		fi
 	fi
 
 	loader_conf=${BSDINSTALL_CHROOT}/boot/loader.conf
@@ -1381,7 +1497,11 @@ configure_target()
 
 configure_freebsd()
 {
-	bsdinstall distextract
+	if [ -n "${netinstall_url:-}" ]; then
+		install_network_distributions
+	else
+		bsdinstall distextract
+	fi
 	bsdinstall bootconfig
 	bsdinstall rootpass
 	bsdinstall netconfig || true
@@ -1427,6 +1547,10 @@ replicate_esp()
 cleanup()
 {
 	set +e
+	if [ -n "${netinstall_work:-}" ] && [ -d "${netinstall_work}" ]; then
+		find "${netinstall_work}" -depth -delete
+		netinstall_work=
+	fi
 	sync
 	if [ "${secondary_esp_mounted:-0}" = 1 ]; then
 		umount "${secondary_esp_mount}"
@@ -1447,6 +1571,8 @@ cleanup()
 install_system()
 {
 	read_config
+	read_netinstall
+	choose_netinstall_url || exit 0
 	storage=$(boot_storage) ||
 	    die "this system was not started by a supported RK3588 U-Boot"
 	case "${storage}" in
