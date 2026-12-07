@@ -1,5 +1,6 @@
 PORTNAME=	rk3588-uboot-tools
 DISTVERSION=	0.5.3
+PORTREVISION=	2
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com

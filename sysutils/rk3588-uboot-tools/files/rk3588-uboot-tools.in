@@ -42,12 +42,12 @@ help()
 	    "-d /dev/provider  Select a GPT ESP explicitly (required if ambiguous)." \
 	    "-e esp-mount      Use an explicit mount point, including installer mounts." \
 	    "Settings:" \
-	    "  freebsd_default_boot  auto or mmcN:P, usbN:P, nvmeN:P, scsiN:P" \
+	    "  default_boot          auto or mmcN:P, usbN:P, nvmeN:P, scsiN:P" \
 	    "  bootmenu_title        1-80 printable ASCII characters" \
 	    "  bootmenu_delay        0-99 seconds" \
 	    "  logo_delay            0-99 seconds" \
-	    "  freebsd_watchdog_enable  0 or 1" \
-	    "  freebsd_watchdog_timeout 60 seconds" \
+	    "  uboot_watchdog_enable   0 or 1" \
+	    "  uboot_watchdog_timeout  60 seconds" \
 	    "" \
 	    "show list  List targets detected by the current U-Boot." \
 	    "show now   Show the target selected for this boot." \
@@ -370,6 +370,22 @@ check_esp()
 		ESP_DEVICE=$(discover_esp) ||
 	    die "cannot identify boot ESP uniquely; specify -d /dev/ESP-provider"
 	fi
+	# Reuse the selected ESP when it is mounted through a GEOM label.
+	if [ "${ESP_EXPLICIT}" -eq 0 ]; then
+		existing_esp=$(mount -p | while read -r source path fs rest; do
+			[ "${fs}" = msdosfs ] || continue
+			[ "$(resolve_provider "${source}" || true)" = "${ESP_DEVICE#/dev/}" ] ||
+			    continue
+			printf '%s\n' "${path}"
+			break
+		done)
+		if [ -n "${existing_esp}" ]; then
+			rmdir "${ESP}" || die "cannot remove temporary ESP mount point"
+			ESP_TEMPORARY=0
+			ESP=${existing_esp}
+			return
+		fi
+	fi
 	mount -t msdosfs "${ESP_DEVICE}" "${ESP}" || die "cannot mount ESP device: ${ESP_DEVICE}"
 	ESP_MOUNTED_BY_TOOL=1
 	mounted_fs=$(mount -p | awk -v path="${ESP}" \
@@ -466,6 +482,7 @@ stage_firmware()
 write_request()
 (
 	request=${ESP}/${REQUEST_NAME}
+	# Keep ESP requests readable by older U-Boot versions.
 	temporary=$(mktemp "${request}.XXXXXX") || die "cannot create request"
 	trap 'rm -f "${temporary}"' EXIT HUP INT TERM
 	{
@@ -574,7 +591,7 @@ gptid/root-esp N/A diskid/DISK-ROOTp2'
 		-p)
 			printf '%s / %s rw 0 0\n' "${ROOT_SOURCE}" "${ROOT_FS}"
 			[ "${TEST_MOUNTED:-0}" -eq 0 ] ||
-			    printf '/dev/gptid/root-esp %s msdosfs rw 0 0\n' "${ESP}"
+			    printf '/dev/gptid/root-esp %s msdosfs rw 0 0\n' "${TEST_MOUNT_PATH:-${ESP}}"
 			;;
 		-t)
 			[ "$#" -eq 4 ] && [ "$2" = msdosfs ] &&
@@ -619,6 +636,16 @@ gptid/root-esp N/A diskid/DISK-ROOTp2'
 		ESP_DEVICE=/dev/gptid/root-esp
 		TEST_MOUNTED=1
 		check_esp
+	)
+	(
+		ESP_EXPLICIT=0
+		ESP_DEVICE=
+		ESP_MOUNTED_BY_TOOL=0
+		ESP_TEMPORARY=0
+		TEST_MOUNTED=1
+		TEST_MOUNT_PATH=/boot/efi
+		check_esp
+		[ "${ESP}:${ESP_TEMPORARY}:${ESP_MOUNTED_BY_TOOL}" = /boot/efi:0:0 ]
 	)
 	if (
 		ESP=/tmp
@@ -674,7 +701,7 @@ self_test()
 	! valid_watchdog_timeout 0
 	valid_title '*** FreeBSD U-Boot Boot Menu ***'
 	! valid_title ''
-	help | grep -q freebsd_default_boot
+	help | grep -q '^  default_boot '
 	print_targets 'mmc0:2,usb0:2' usb0:2 | grep -q 'usb0:2 (current)'
 	read_entry "${ENTRY_TEMPLATE}"
 	[ "${entry_file}" != "${ENTRY_TEMPLATE}" ] || die "self-test: template became test output"
@@ -743,7 +770,9 @@ show)
 	next)
 		check_esp
 		if [ -f "${ESP}/${REQUEST_NAME}" ]; then
-			cat "${ESP}/${REQUEST_NAME}"
+			sed -e 's/^freebsd_default_boot=/default_boot=/' \
+			    -e 's/^freebsd_watchdog_/uboot_watchdog_/' \
+			    "${ESP}/${REQUEST_NAME}"
 		else
 			echo "No pending U-Boot request."
 		fi
@@ -773,7 +802,7 @@ set)
 		*) die "expected name=value: ${assignment}" ;;
 		esac
 		case "${name}" in
-		freebsd_default_boot)
+		default_boot|freebsd_default_boot)
 			[ "${have_default}" -eq 0 ] || die "duplicate ${name}"
 			valid_target "${value}" || die "invalid boot target: ${value}"
 			have_default=1
@@ -797,13 +826,13 @@ set)
 			have_logo_delay=1
 			logo_delay_value=${value}
 			;;
-		freebsd_watchdog_enable)
+		uboot_watchdog_enable|freebsd_watchdog_enable)
 			[ "${have_watchdog_enable}" -eq 0 ] || die "duplicate ${name}"
 			case "${value}" in 0|1) ;; *) die "invalid watchdog state: ${value}" ;; esac
 			have_watchdog_enable=1
 			watchdog_enable_value=${value}
 			;;
-		freebsd_watchdog_timeout)
+		uboot_watchdog_timeout|freebsd_watchdog_timeout)
 			[ "${have_watchdog_timeout}" -eq 0 ] || die "duplicate ${name}"
 			valid_watchdog_timeout "${value}" || die "invalid watchdog timeout: ${value}"
 			have_watchdog_timeout=1
