@@ -1307,10 +1307,6 @@ mount_target()
 		    "${ZFS_POOL_NAME}"
 	fi
 
-	mkdir -p "${BSDINSTALL_CHROOT}/boot/efi"
-	mount -t msdosfs "/dev/${target_disk}p2" \
-	    "${BSDINSTALL_CHROOT}/boot/efi"
-	esp_mounted=1
 	printf '/dev/gptid/%s\t/boot/efi\tmsdosfs\trw,noatime\t0\t0\n' \
 	    "${esp_uuid}" >> "${PATH_FSTAB}"
 	if [ "${SWAP_MIB}" -gt 0 ]; then
@@ -1492,7 +1488,7 @@ configure_target()
 	"${uboot_tools}" -e "${BSDINSTALL_CHROOT}/boot/efi" \
 	    entry install "${uboot_entry}"
 	"${uboot_tools}" -e "${BSDINSTALL_CHROOT}/boot/efi" set \
-	    freebsd_default_boot="${boot_target}"
+	    default_boot="${boot_target}"
 }
 
 configure_freebsd()
@@ -1502,6 +1498,11 @@ configure_freebsd()
 	else
 		bsdinstall distextract
 	fi
+	# Restore distribution directory metadata on the root filesystem.
+	mkdir -p "${BSDINSTALL_CHROOT}/boot/efi"
+	mount -t msdosfs "/dev/${target_disk}p2" \
+	    "${BSDINSTALL_CHROOT}/boot/efi"
+	esp_mounted=1
 	bsdinstall bootconfig
 	bsdinstall rootpass
 	bsdinstall netconfig || true
