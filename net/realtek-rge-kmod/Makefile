@@ -3,7 +3,19 @@ PORTVERSION=	20260903
 DISTVERSIONPREFIX=	v
 CATEGORIES=	net
 PKGNAMEPREFIX=	realtek-
+FLAVORS=	generic g98
+FLAVOR?=	${FLAVORS:[1]}
 PKGNAMESUFFIX=	-kmod
+
+.if ${FLAVOR} == g98
+PKGNAMESUFFIX=	-kmod-g98
+CONFLICTS_INSTALL=	realtek-rge-kmod-[0-9]*
+.if empty(EXTRA_PATCHES:M*/patch-g98-led-profile)
+IGNORE=	requires the G98 LED patch from the builder
+.endif
+.else
+CONFLICTS_INSTALL=	realtek-rge-kmod-g98-*
+.endif
 
 MAINTAINER=	am910021@gmail.com
 COMMENT=	Kernel module for Realtek 8125/8126/8127 network cards
