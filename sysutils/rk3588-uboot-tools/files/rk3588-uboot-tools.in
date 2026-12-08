@@ -35,6 +35,7 @@ help()
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] watchdog off|on 60" \
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] entry show" \
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] entry install [entry-file]" \
+	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] entry rename name" \
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade firmware-update.bin" \
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade verify firmware-update.bin" \
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade show|clear" \
@@ -55,7 +56,7 @@ help()
 	    "show watchdog  Show the watchdog state used for this boot." \
 	    "ESP commands prefer the current EFI loader ESP; fstab is never used." \
 	    "Automatic mounts use a private temporary directory and are unmounted on exit." \
-	    "entry     Validate, show or atomically install a boot entry." \
+	    "entry     Show, rename or atomically install a boot entry." \
 	    "upgrade  Verify and stage a compatible one-shot firmware update."
 }
 
@@ -221,7 +222,16 @@ install_entry()
 	target=${ESP}/${ENTRY_NAME}
 	temporary=$(mktemp "${target}.XXXXXX") || die "cannot create boot entry"
 	trap 'rm -f "${temporary}"' EXIT HUP INT TERM
-	cp "${source_file}" "${temporary}"
+	if [ "$#" -eq 2 ]; then
+		valid_entry_name "$2" || die "invalid boot entry name"
+		NEW_ENTRY_NAME="$2" awk '
+		    /^name=/ { print "name=" ENVIRON["NEW_ENTRY_NAME"]; next }
+		    { print }
+		' "${source_file}" > "${temporary}"
+		read_entry "${temporary}" || die "invalid renamed boot entry"
+	else
+		cp "${source_file}" "${temporary}"
+	fi
 	mv -f "${temporary}" "${target}"
 	trap - EXIT HUP INT TERM
 	sync
@@ -712,6 +722,20 @@ self_test()
 	read_entry "${entry_file}"
 	[ "${ENTRY_MENU_NAME}:${ENTRY_TYPE}:${ENTRY_PARTITION}" = \
 	    'Armbian:extlinux:2' ]
+	(
+		ESP=${entry_file%/*}
+		ENTRY_NAME=${entry_file##*/}
+		printf '%s\n' '# Preserve this comment' >> "${entry_file}"
+		install_entry "${entry_file}" 'Armbian & FreeBSD' >/dev/null
+		read_entry "${entry_file}"
+		[ "${ENTRY_MENU_NAME}:${ENTRY_TYPE}:${ENTRY_PATH}:${ENTRY_PARTITION}" = \
+		    'Armbian & FreeBSD:extlinux:/boot/extlinux/extlinux.conf:2' ]
+		grep -Fxq '# Preserve this comment' "${entry_file}"
+		if (install_entry "${entry_file}" 'name=invalid') >/dev/null 2>&1; then
+			die "self-test: invalid rename accepted"
+		fi
+		grep -Fxq 'name=Armbian & FreeBSD' "${entry_file}"
+	)
 	printf '%s\n' 'format=1' 'name=Bad' 'name=Duplicate' 'type=efi' \
 	    'path=/EFI/BOOT/BOOTAA64.EFI' > "${bad_entry}"
 	! read_entry "${bad_entry}"
@@ -880,6 +904,10 @@ entry)
 	2:install)
 		check_esp
 		install_entry "$2"
+		;;
+	2:rename)
+		check_esp
+		install_entry "${ESP}/${ENTRY_NAME}" "$2"
 		;;
 	*) usage ;;
 	esac
