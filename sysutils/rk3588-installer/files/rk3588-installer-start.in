@@ -69,7 +69,9 @@ while :; do
 	install)
 		trap true INT
 		%%PREFIX%%/sbin/rk3588-install
+		status=$?
 		trap - INT
+		[ "${status}" -ne 10 ] || exit 0
 		;;
 	live)
 		exit 0

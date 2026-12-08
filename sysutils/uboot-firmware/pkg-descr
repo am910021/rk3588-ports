@@ -1,0 +1,4 @@
+Board-specific U-Boot firmware for RK3588 in 16 MiB and 32 MiB layouts.
+The MMC subpackage supplies the complete images used by the offline
+installer. The main package adds SPI images, update payloads and build
+artifacts under the same local share directory.

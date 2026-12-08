@@ -481,6 +481,42 @@ Choose NO when boot firmware is provided by SPI or another disk." \
 	esac
 }
 
+# Select the MMC firmware before geometry and erase confirmation.
+choose_firmware_size()
+{
+	FIRMWARE_MIB=${default_firmware_mib}
+	FIRMWARE_UPDATE_BYTES=${default_firmware_bytes}
+	firmware_file=${PAYLOAD}/firmware-update.bin
+	[ "${install_uboot}" = YES ] || return 0
+	[ -d "${PAYLOAD}/firmware" ] || return 0
+
+	new_firmware_mib=${RK3588_INSTALL_FIRMWARE_MIB:-}
+	if [ -z "${new_firmware_mib}" ]; then
+		case "$(ofwdump -P freebsd,uboot-firmware-size -S /chosen 2>/dev/null || true)" in
+		33030144) firmware_default=32 ;;
+		*) firmware_default=16 ;;
+		esac
+		exec 3>&1
+		if new_firmware_mib=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "U-Boot firmware size" --default-item "${chosen_firmware_mib:-${firmware_default}}" \
+		    --menu "Select the firmware reserve on the target disks." 0 0 0 \
+		    16 "16 MiB" 32 "32 MiB" 2>&1 1>&3); then
+			exec 3>&-
+		else
+			exec 3>&-
+			return 1
+		fi
+	fi
+	case "${new_firmware_mib}" in
+	16|32) ;;
+	*) die "RK3588_INSTALL_FIRMWARE_MIB must be 16 or 32" ;;
+	esac
+	FIRMWARE_MIB=${new_firmware_mib}
+	chosen_firmware_mib=${FIRMWARE_MIB}
+	FIRMWARE_UPDATE_BYTES=$((FIRMWARE_MIB * 1024 * 1024))
+	firmware_file=${PAYLOAD}/firmware/${FIRMWARE_MIB}m/firmware-mmc.bin
+}
+
 choose_esp_size()
 {
 	if [ -n "${RK3588_INSTALL_ESP_MIB:-}" ]; then
@@ -523,8 +559,13 @@ read_netinstall()
 	    die "cannot read the default NETINSTALL URL"
 	awk '
 	    NF != 2 || length($1) != 64 || $1 ~ /[^a-f0-9]/ { exit 1 }
-	    $2 !~ /^(dist\/(base|kernel)\.txz|(pkg|files)\/[A-Za-z0-9_.+-]+\.pkg)$/ { exit 1 }
-	    seen[$2]++ { exit 1 }
+	    {
+	        n = split($2, path, "/")
+	        if (n != 2 && (n != 3 || path[2] != $1)) exit 1
+	        entry = path[1] "/" path[n]
+	        if (entry !~ /^(dist\/(base|kernel)\.txz|(pkg|files)\/[A-Za-z0-9_.+-]+\.pkg)$/) exit 1
+	        if (seen[entry]++) exit 1
+	    }
 	    END {
 	        if (!seen["dist/base.txz"] || !seen["dist/kernel.txz"] ||
 	            !seen["pkg/pkg.pkg"] || !seen["pkg/uboot-tools.pkg"]) exit 1
@@ -586,7 +627,12 @@ install_network_distributions()
 {
 	netinstall_work=$(mktemp -d "${BSDINSTALL_CHROOT}/.rk3588-netinstall.XXXXXX")
 	for archive in ${DISTRIBUTIONS}; do
-		fetch_netinstall_file "dist/${archive}" "${netinstall_work}/set.txz"
+		path=$(awk -v archive="${archive}" '
+		    { n = split($2, part, "/") }
+		    part[1] == "dist" && part[n] == archive { print $2 }
+		' "${netinstall_manifest}")
+		[ -n "${path}" ] || die "missing NETINSTALL distribution: ${archive}"
+		fetch_netinstall_file "${path}" "${netinstall_work}/set.txz"
 		tar -xpf "${netinstall_work}/set.txz" -C "${BSDINSTALL_CHROOT}"
 		: > "${netinstall_work}/set.txz"
 	done
@@ -1102,11 +1148,17 @@ preflight_install()
 		die "ZFS pool ${ZFS_POOL_NAME} is already imported"
 	fi
 	if [ "${install_uboot}" = YES ]; then
-		[ -f "${PAYLOAD}/firmware-update.bin" ] ||
-		    die "missing ${PAYLOAD}/firmware-update.bin"
-		[ "$(stat -f %z "${PAYLOAD}/firmware-update.bin")" -eq \
-		    "${FIRMWARE_UPDATE_BYTES}" ] ||
-		    die "firmware-update.bin has an unexpected size"
+		[ -f "${firmware_file}" ] || die "missing ${firmware_file}"
+		[ "$(stat -f %z "${firmware_file}")" -eq "${FIRMWARE_UPDATE_BYTES}" ] ||
+		    die "${firmware_file} has an unexpected size"
+		if [ -d "${PAYLOAD}/firmware" ]; then
+			[ -r "${firmware_file%/*}/sha256" ] ||
+			    die "missing checksum for ${firmware_file}"
+			IFS= read -r firmware_sha < "${firmware_file%/*}/sha256" ||
+			    die "cannot read checksum for ${firmware_file}"
+			[ "$(sha256 -q "${firmware_file}")" = "${firmware_sha}" ] ||
+			    die "SHA-256 mismatch: ${firmware_file}"
+		fi
 	fi
 	[ -n "${netinstall_url:-}" ] || bsdinstall checksum
 }
@@ -1122,20 +1174,52 @@ install_firmware()
 	selected_has "${target_disks}" "${firmware_disk}" ||
 	    die "refusing U-Boot write to unselected disk"
 
-	firmware=${PAYLOAD}/firmware-update.bin
+	firmware=${firmware_file:-${PAYLOAD}/firmware-update.bin}
 	firmware_sectors=$((FIRMWARE_UPDATE_BYTES / 512))
 	[ -f "${firmware}" ] || die "missing ${firmware}"
 	[ "$(stat -f %z "${firmware}")" -eq "${FIRMWARE_UPDATE_BYTES}" ] ||
 	    die "${firmware} has an unexpected size"
 
 	echo "Writing RK3588 firmware prefix to /dev/${firmware_disk}"
-	dd if="${firmware}" of="/dev/${firmware_disk}" bs=512 \
-	    count="${firmware_sectors}" conv=notrunc,fsync status=none
+	write_firmware_prefix "${firmware}" "/dev/${firmware_disk}" \
+	    "${firmware_sectors}" || die "firmware write failed on /dev/${firmware_disk}"
+	echo "Verifying RK3588 firmware on /dev/${firmware_disk}"
 	cmp -s -n "${FIRMWARE_UPDATE_BYTES}" \
 	    "${firmware}" "/dev/${firmware_disk}" ||
 	    die "firmware readback verification failed"
 	echo "Firmware readback verification passed"
 }
+
+write_firmware_prefix()
+(
+	if [ ! -t 0 ] || [ ! -t 1 ]; then
+		dd if="$1" of="$2" bs=512 count="$3" conv=notrunc,fsync status=none
+		exit $?
+	fi
+
+	set -o pipefail
+	{
+		LC_ALL=C dd if="$1" of="$2" bs=512 count="$3" \
+		    conv=notrunc,fsync status=progress && printf 'complete\r'
+	} 2>&1 | awk -v RS='\r' -v total="$(($3 * 512))" -v target="$2" '
+		function update(percent) {
+			printf "XXX\n%d\nWriting RK3588 firmware to %s...\nXXX\n", percent, target
+			fflush()
+		}
+		$1 ~ /^[0-9]+$/ && $2 == "bytes" {
+			percent = int(100 * $1 / total)
+			update(percent >= 100 ? 99 : percent)
+		}
+		/(^|\n)complete$/ { update(100) }
+		/(^|\n)dd:/ {
+			for (i = 1; i <= split($0, lines, "\n"); i++)
+				if (lines[i] ~ /^dd:/)
+					print lines[i] > "/dev/stderr"
+		}
+		END { print "EOF" }
+	' | bsddialog --backtitle "RK3588 FreeBSD Installer" --title "Writing U-Boot" \
+	    --gauge "Writing RK3588 firmware to $2..." 0 0 0
+)
 
 partition_target()
 {
@@ -1491,6 +1575,44 @@ configure_target()
 	    default_boot="${boot_target}"
 }
 
+configure_network()
+{
+	while :; do
+		network_work=$(mktemp -d "${install_work}/network.XXXXXX")
+		: > "${network_work}/resolv.conf"
+		if BSDINSTALL_TMPETC="${network_work}" bsdinstall netconfig; then
+			network_summary=$(
+				for config in rc.conf.net rc.conf.net.wlan resolv.conf; do
+					[ -f "${network_work}/${config}" ] || continue
+					cat "${network_work}/${config}"
+				done
+			)
+		else
+			network_summary=
+		fi
+
+		status=0
+		bsddialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Review Network Settings" --ok-label "Continue" \
+		    --cancel-label "Edit" --extra-button --extra-label "Skip Network" \
+		    --yesno "${network_summary:-No network settings were selected.}" 0 0 ||
+		    status=$?
+		case "${status}" in
+		0)
+			[ -n "${network_summary}" ] || return 0
+			for config in rc.conf.net rc.conf.net.wlan resolv.conf wpa_supplicant.conf; do
+				[ -f "${network_work}/${config}" ] || continue
+				cp -p "${network_work}/${config}" "${BSDINSTALL_TMPETC}/"
+			done
+			return 0
+			;;
+		1|5) ;;
+		3) return 0 ;;
+		*) die "could not display the network settings review" ;;
+		esac
+	done
+}
+
 configure_freebsd()
 {
 	if [ -n "${netinstall_url:-}" ]; then
@@ -1505,7 +1627,7 @@ configure_freebsd()
 	esp_mounted=1
 	bsdinstall bootconfig
 	bsdinstall rootpass
-	bsdinstall netconfig || true
+	configure_network
 	bsdinstall time
 	bsdinstall services
 	choose_rk3588_services
@@ -1545,33 +1667,121 @@ replicate_esp()
 	done
 }
 
-cleanup()
+unmount_completion_devfs()
 {
+	completion_devfs=${BSDINSTALL_CHROOT}/dev
+	umount "${completion_devfs}" 2>/dev/null && return 0
+
+	# dhclient in the installed system can outlive the shell and hold BPF open.
+	devfs_users=$(fstat -f "${completion_devfs}") || return 1
+	dhcp_pids=$(printf '%s\n' "${devfs_users}" | awk '
+		$2 == "dhclient" && $3 ~ /^[0-9]+$/ && !seen[$3]++ { print $3 }
+	')
+	if [ -n "${dhcp_pids}" ]; then
+		kill -TERM ${dhcp_pids} 2>/dev/null || :
+		for attempt in 1 2 3 4 5; do
+			umount "${completion_devfs}" 2>/dev/null && return 0
+			sleep 1
+		done
+	fi
+	umount "${completion_devfs}"
+}
+
+cleanup()
+(
 	set +e
+	cleanup_status=0
 	if [ -n "${netinstall_work:-}" ] && [ -d "${netinstall_work}" ]; then
 		find "${netinstall_work}" -depth -delete
 		netinstall_work=
 	fi
 	sync
+	if [ "${completion_devfs_mounted:-0}" = 1 ]; then
+		unmount_completion_devfs || cleanup_status=1
+	fi
 	if [ "${secondary_esp_mounted:-0}" = 1 ]; then
-		umount "${secondary_esp_mount}"
+		umount "${secondary_esp_mount}" || cleanup_status=1
 	fi
 	if [ "${esp_mounted:-0}" = 1 ]; then
-		umount "${BSDINSTALL_CHROOT}/boot/efi"
+		umount "${BSDINSTALL_CHROOT}/boot/efi" || cleanup_status=1
 	fi
 	if [ "${pool_created:-0}" = 1 ]; then
-		zpool export "${ZFS_POOL_NAME}"
+		zpool export "${ZFS_POOL_NAME}" || cleanup_status=1
 	elif [ "${root_mounted:-0}" = 1 ]; then
-		umount "${BSDINSTALL_CHROOT}"
+		umount "${BSDINSTALL_CHROOT}" || cleanup_status=1
 	fi
-	if [ -n "${install_work:-}" ] && [ -d "${install_work}" ]; then
+	if [ "${cleanup_status}" = 0 ] &&
+	    [ -n "${install_work:-}" ] && [ -d "${install_work}" ]; then
 		find "${install_work}" -depth -delete
 	fi
+	return "${cleanup_status}"
+)
+
+start_installed_shell_network()
+{
+	chroot "${BSDINSTALL_CHROOT}" /bin/sh -s <<'EOF'
+. /etc/rc.subr
+. /etc/network.subr
+load_rc_config network
+
+network_status=0
+/etc/rc.d/netif quietstart || network_status=1
+for iface in $(list_net_interfaces); do
+	if dhcpif "${iface}" && ! syncdhcpif "${iface}"; then
+		# The installer has no target-side devd to start asynchronous DHCP.
+		/etc/rc.d/dhclient quietstart "${iface}" || network_status=1
+	fi
+done
+/etc/rc.d/routing static any || network_status=1
+exit "${network_status}"
+EOF
+}
+
+choose_completion_action()
+{
+	while :; do
+		exec 3>&1
+		completion_action=$(dialog --backtitle "RK3588 FreeBSD Installer" \
+		    --title "Installation Complete" --cancel-label "Live System" \
+		    --menu "FreeBSD has been installed. What would you like to do next?" \
+		    0 0 0 \
+		    reboot "Reboot into the installed system" \
+		    live "Continue using the live system" \
+		    shell "Open a shell in the installed system" 2>&1 1>&3) ||
+		    completion_action=live
+		exec 3>&-
+		case "${completion_action}" in
+		reboot|live) return ;;
+		shell)
+			clear
+			if [ -z "$(mounted_provider "${BSDINSTALL_CHROOT}/dev")" ]; then
+				if ! mount -t devfs devfs "${BSDINSTALL_CHROOT}/dev"; then
+					dialog --title "Installed System Shell" \
+					    --msgbox "Could not mount /dev in the installed system." 0 0
+					continue
+				fi
+				completion_devfs_mounted=1
+			fi
+			echo "This shell is in the installed system (chroot)."
+			echo "Starting networking using the installed system's settings..."
+			start_installed_shell_network ||
+			    echo "Could not fully configure networking. You can still use the shell." >&2
+			echo "Type exit to return to the completion menu."
+			chroot "${BSDINSTALL_CHROOT}" /bin/sh -l || :
+			if [ "${completion_devfs_mounted:-0}" = 1 ] &&
+			    unmount_completion_devfs; then
+				completion_devfs_mounted=0
+			fi
+			;;
+		esac
+	done
 }
 
 install_system()
 {
 	read_config
+	default_firmware_mib=${FIRMWARE_MIB}
+	default_firmware_bytes=${FIRMWARE_UPDATE_BYTES}
 	read_netinstall
 	choose_netinstall_url || exit 0
 	storage=$(boot_storage) ||
@@ -1588,7 +1798,7 @@ install_system()
 	pool_created=0
 	secondary_esp_mounted=0
 	install_work=
-	trap cleanup EXIT
+	trap 'cleanup || echo "Could not fully unmount the installation target." >&2' EXIT
 	trap 'exit 1' HUP INT TERM
 
 	prepare_bsdinstall
@@ -1620,6 +1830,7 @@ install_system()
 			choose_swap edit || exit 0
 		fi
 		choose_uboot
+		choose_firmware_size || exit 0
 		choose_esp_size || exit 0
 		choose_root_size "${review_mode}"
 		calculate_layout
@@ -1631,10 +1842,21 @@ install_system()
 	partition_target
 	mount_target
 	configure_freebsd
-	cleanup
+	completion_action=
+	if [ "${interactive_completion:-no}" = yes ] && [ -t 0 ] && [ -t 1 ]; then
+		choose_completion_action
+	fi
 	trap - EXIT HUP INT TERM
+	cleanup || die "could not fully unmount the installation target"
 
 	echo "FreeBSD installation on /dev/${target_disk} completed."
+	case "${completion_action}" in
+	reboot)
+		# runconsoles kills background descendants when the launcher exits.
+		exec /sbin/reboot
+		;;
+	live) exit 10 ;; # Tell the welcome launcher to continue to the live system.
+	esac
 }
 
 assert_eq()
@@ -1654,6 +1876,93 @@ selftest()
 	esac
 
 	install_work=$(mktemp -d /tmp/rk3588-install-selftest.XXXXXX)
+	(
+		BSDINSTALL_TMPETC=${install_work}/etc
+		mkdir "${BSDINSTALL_TMPETC}"
+		bsdinstall()
+		{
+			assert_eq "$1" netconfig
+			if [ -f "${install_work}/reviewed" ]; then
+				echo 'ifconfig_rge1="DHCP"' > "${BSDINSTALL_TMPETC}/rc.conf.net"
+			else
+				echo 'ifconfig_wlan0="WPA DHCP"' > "${BSDINSTALL_TMPETC}/rc.conf.net"
+				touch "${BSDINSTALL_TMPETC}/wpa_supplicant.conf"
+			fi
+		}
+		bsddialog()
+		{
+			[ ! -f "${install_work}/reviewed" ] || return 0
+			touch "${install_work}/reviewed"
+			return 1
+		}
+		configure_network
+		assert_eq "$(cat "${BSDINSTALL_TMPETC}/rc.conf.net")" 'ifconfig_rge1="DHCP"'
+		test ! -e "${BSDINSTALL_TMPETC}/wpa_supplicant.conf"
+		bsddialog() { return 3; }
+		configure_network
+		assert_eq "$(cat "${BSDINSTALL_TMPETC}/rc.conf.net")" 'ifconfig_rge1="DHCP"'
+	)
+	(
+		BSDINSTALL_CHROOT=${install_work}/target
+		dialog()
+		{
+			if [ -f "${install_work}/shell-opened" ]; then
+				echo reboot >&2
+			else
+				echo shell >&2
+			fi
+		}
+		clear() { :; }
+		mounted_provider() { :; }
+		mount()
+		{
+			assert_eq "$*" "-t devfs devfs ${BSDINSTALL_CHROOT}/dev"
+			touch "${install_work}/devfs-mounted"
+		}
+		umount()
+		{
+			assert_eq "$1" "${BSDINSTALL_CHROOT}/dev"
+			test -f "${install_work}/shell-opened"
+			[ -f "${install_work}/dhclient-stopped" ] || return 1
+			touch "${install_work}/devfs-unmounted"
+		}
+		fstat()
+		{
+			assert_eq "$*" "-f ${BSDINSTALL_CHROOT}/dev"
+			printf '%s\n' 'root dhclient 101 0' '_dhcp dhclient 101 7' \
+			    '_dhcp dhclient 102 7' 'root other 103 0'
+		}
+		kill()
+		{
+			assert_eq "$*" "-TERM 101 102"
+			touch "${install_work}/dhclient-stopped"
+		}
+		chroot()
+		{
+			assert_eq "$1" "${BSDINSTALL_CHROOT}"
+			assert_eq "$2" /bin/sh
+			test -f "${install_work}/devfs-mounted"
+			case "$3" in
+			-s)
+				cat > "${install_work}/network.sh"
+				sh -n "${install_work}/network.sh"
+				grep -Fq '/etc/rc.d/dhclient quietstart' "${install_work}/network.sh"
+				touch "${install_work}/network-started"
+				;;
+			-l)
+				test -f "${install_work}/network-started"
+				touch "${install_work}/shell-opened"
+				;;
+			*) die "unexpected chroot command $3" ;;
+			esac
+		}
+		choose_completion_action
+		assert_eq "${completion_action}" reboot
+		test -f "${install_work}/devfs-unmounted"
+		dialog() { return 1; }
+		choose_completion_action
+		assert_eq "${completion_action}" live
+	)
 	cat > "${install_work}/base.conf" <<'EOF'
 baseline="kept"
 shared="base"
@@ -2129,6 +2438,33 @@ kernel' base; then
 	RK3588_INSTALL_ESP_MIB=1024
 	choose_esp_size
 	assert_eq "${ESP_MIB}" 1024
+	(
+		PAYLOAD=$(mktemp -d /tmp/rk3588-firmware-size.XXXXXX)
+		mkdir "${PAYLOAD}/firmware"
+		trap 'rmdir "${PAYLOAD}/firmware" "${PAYLOAD}"' EXIT
+		default_firmware_mib=16
+		default_firmware_bytes=16252928
+		install_uboot=YES
+		ofwdump() { echo 33030144; }
+		dialog() {
+			[ "$6" = 32 ] || return 1
+			echo 32 >&2
+		}
+		choose_firmware_size
+		assert_eq "${FIRMWARE_MIB}:${FIRMWARE_UPDATE_BYTES}" 32:33554432
+		assert_eq "${firmware_file}" "${PAYLOAD}/firmware/32m/firmware-mmc.bin"
+		RK3588_INSTALL_FIRMWARE_MIB=16
+		choose_firmware_size
+		assert_eq "${FIRMWARE_MIB}:${FIRMWARE_UPDATE_BYTES}" 16:16777216
+		install_uboot=NO
+		choose_firmware_size
+		assert_eq "${FIRMWARE_MIB}:${FIRMWARE_UPDATE_BYTES}" 16:16252928
+		rmdir "${PAYLOAD}/firmware"
+		trap 'rmdir "${PAYLOAD}"' EXIT
+		install_uboot=YES
+		choose_firmware_size
+		assert_eq "${firmware_file}" "${PAYLOAD}/firmware-update.bin"
+	) || die "selftest: firmware size selection failed"
 	if (RK3588_INSTALL_ESP_MIB=47; choose_esp_size) >/dev/null 2>&1; then
 		die "selftest: ESP smaller than 48 MiB must be rejected"
 	fi
@@ -2159,6 +2495,7 @@ kernel' base; then
 
 case "${1:-launch}" in
 launch)
+	interactive_completion=yes
 	install_system
 	;;
 install)
