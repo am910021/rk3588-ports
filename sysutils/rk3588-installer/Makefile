@@ -1,6 +1,6 @@
 PORTNAME=	rk3588-installer
 DISTVERSION=	0.6.20
-PORTREVISION=	13
+PORTREVISION=	14
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -14,7 +14,7 @@ FLAVOR?=	${FLAVORS:[1]}
 .if ${FLAVOR} != generic
 BOARD_NAME=	${FLAVOR:S/_/-/g}
 PKGNAMESUFFIX=	-${BOARD_NAME}
-RUN_DEPENDS=	rk3588-uboot-firmware-${BOARD_NAME}-mmc>=0:sysutils/uboot-firmware@${FLAVOR}~mmc \
+RUN_DEPENDS=	rk3588-uboot-firmware-${BOARD_NAME}-mmc>=0:sysutils/rk3588-uboot-firmware@${FLAVOR}~mmc \
 		rk3588-uboot-tools>=0:sysutils/rk3588-uboot-tools
 .if ${FLAVOR} == nanopc_t6_lts
 RUN_DEPENDS+=	realtek-rge-kmod>=0:net/realtek-rge-kmod@generic \
