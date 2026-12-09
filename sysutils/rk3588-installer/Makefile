@@ -1,6 +1,6 @@
 PORTNAME=	rk3588-installer
 DISTVERSION=	0.6.20
-PORTREVISION=	11
+PORTREVISION=	12
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -21,7 +21,7 @@ RUN_DEPENDS+=	realtek-rge-kmod>=0:net/realtek-rge-kmod@generic \
 		rtlbt-firmware>=0:comms/rtlbt-firmware
 .else
 RUN_DEPENDS+=	realtek-rge-kmod-g98>=0:net/realtek-rge-kmod@g98 \
-		motorcomm-yt921x-kmod>=0:net/motorcomm-yt921x-kmod
+		motorcomm-yt921x-kmod-g98>=0:net/motorcomm-yt921x-kmod@g98
 .endif
 .endif
 
