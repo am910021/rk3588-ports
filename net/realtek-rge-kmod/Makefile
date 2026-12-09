@@ -11,9 +11,7 @@ PKGNAMESUFFIX=	-kmod
 PORTREVISION=	1
 PKGNAMESUFFIX=	-kmod-g98
 CONFLICTS_INSTALL=	realtek-rge-kmod-[0-9]*
-.if empty(EXTRA_PATCHES:M*/patch-g98-led-profile)
-IGNORE=	requires the G98 LED patch from the builder
-.endif
+EXTRA_PATCHES+=	${FILESDIR}/extra-patch-g98-led-profile
 .else
 CONFLICTS_INSTALL=	realtek-rge-kmod-g98-*
 .endif
