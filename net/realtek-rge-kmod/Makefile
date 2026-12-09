@@ -8,6 +8,7 @@ FLAVOR?=	${FLAVORS:[1]}
 PKGNAMESUFFIX=	-kmod
 
 .if ${FLAVOR} == g98
+PORTREVISION=	1
 PKGNAMESUFFIX=	-kmod-g98
 CONFLICTS_INSTALL=	realtek-rge-kmod-[0-9]*
 .if empty(EXTRA_PATCHES:M*/patch-g98-led-profile)
