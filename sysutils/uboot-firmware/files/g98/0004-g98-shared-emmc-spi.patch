@@ -1,0 +1,331 @@
+diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
+--- a/cmd/rk3588_boot_menu.c
++++ b/cmd/rk3588_boot_menu.c
+@@ -4,6 +4,10 @@
+ #include <command.h>
+ #include <cli.h>
+ #include <dm.h>
++#include <dm/device-internal.h>
++#include <dm/lists.h>
++#include <dm/pinctrl.h>
++#include <dm/root.h>
+ #include <env.h>
+ #include <fs.h>
+ #include <init.h>
+@@ -25,6 +29,91 @@
+ #include <linux/sizes.h>
+ #endif
+ 
++/*
++ * The G98-v2 SPI and eMMC controllers share a pin bank. Keep the SFC
++ * available outside scoped eMMC operations, including when no card is fitted.
++ */
++static struct udevice *shared_emmc;
++
++static bool shared_emmc_pins(void)
++{
++	return CONFIG_IS_ENABLED(DM_MMC) &&
++		env_get_ulong("rk_boot_storage", 10, 0) == 9 &&
++		ofnode_read_bool(ofnode_path("/mmc@fe2e0000"),
++				 "g98,shares-sfc-pins");
++}
++
++static int shared_spi_restore(void)
++{
++	ofnode node = ofnode_path("/mmc@fe2e0000");
++	struct udevice *spi;
++	int ret;
++
++	if (shared_emmc) {
++		ret = device_remove(shared_emmc, DM_REMOVE_NORMAL);
++		if (ret)
++			return ret;
++		ret = device_unbind(shared_emmc);
++		if (ret)
++			return ret;
++		shared_emmc = NULL;
++	}
++	ret = ofnode_set_enabled(node, false);
++	if (ret)
++		return ret;
++
++	ret = device_find_global_by_ofnode(ofnode_path("/spi@fe2b0000"),
++					   &spi);
++	if (ret)
++		return ret;
++	return pinctrl_select_state(spi, "default");
++}
++
++static int shared_emmc_open(void)
++{
++	ofnode node = ofnode_path("/mmc@fe2e0000");
++	struct udevice *spi;
++	struct mmc *mmc;
++	struct blk_desc *desc;
++	u8 probe[512] __aligned(ARCH_DMA_MINALIGN);
++	int ret, restore_ret;
++
++	if (shared_emmc)
++		return 0;
++	ret = device_find_global_by_ofnode(ofnode_path("/spi@fe2b0000"),
++					   &spi);
++	if (ret)
++		return ret;
++	ret = device_remove(spi, DM_REMOVE_NORMAL);
++	if (ret)
++		return ret;
++	ret = ofnode_set_enabled(node, true);
++	if (!ret)
++		ret = lists_bind_fdt(dm_root(), node, &shared_emmc, NULL, false);
++	if (!ret)
++		ret = shared_emmc ? device_probe(shared_emmc) : -ENODEV;
++	if (!ret) {
++		mmc = mmc_get_mmc_dev(shared_emmc);
++		ret = mmc ? mmc_init(mmc) : -ENODEV;
++		if (!ret) {
++			desc = mmc_get_blk_desc(mmc);
++			if (!desc || desc->blksz != sizeof(probe)) {
++				ret = -EIO;
++			} else {
++				blkcache_invalidate(desc->uclass_id, desc->devnum);
++				if (blk_dread(desc, 0, 1, probe) != 1)
++					ret = -EIO;
++			}
++		}
++	}
++	if (!ret)
++		return 0;
++
++	printf("G98: eMMC probe failed (%d)\n", ret);
++	restore_ret = shared_spi_restore();
++	return restore_ret ? restore_ret : ret;
++}
++
+ #define FREEBSD_LOADER_PATH	"/EFI/FreeBSD/loader.efi"
+ #define FREEBSD_MENU_NAME_PATH	"/uboot-menu-name"
+ #define FREEBSD_MENU_NAME_SIZE	32
+@@ -475,6 +564,9 @@
+ 	struct freebsd_request request;
+ 	char *saved[FREEBSD_REQUEST_KEYS] = {};
+ 	bool changed[FREEBSD_REQUEST_KEYS] = {};
++	bool shared = shared_emmc && desc->uclass_id == UCLASS_MMC;
++	const char *ifname = blk_get_uclass_name(desc->uclass_id);
++	int devnum = desc->devnum;
+ 	const char *current;
+ 	int key;
+ 	int ret;
+@@ -509,7 +601,18 @@
+ 	ret = 0;
+ 	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++) {
+ 		if (changed[key]) {
++			if (shared) {
++				ret = shared_spi_restore();
++				if (ret)
++					break;
++			}
+ 			ret = env_save();
++			if (shared) {
++				int open_ret = shared_emmc_open();
++
++				if (ret || open_ret)
++					ret = -EIO;
++			}
+ 			break;
+ 		}
+ 	}
+@@ -517,7 +620,7 @@
+ 		goto restore;
+ 
+ 	printf("Accepted %s from %s%d:%d\n", FREEBSD_REQUEST_PATH,
+-	       blk_get_uclass_name(desc->uclass_id), desc->devnum, part);
++	       ifname, devnum, part);
+ 	goto out;
+ 
+ restore:
+@@ -526,8 +629,7 @@
+ 			env_set(freebsd_request_names[key], saved[key]);
+ 	}
+ 	printf("Keeping %s on %s%d:%d: environment update failed\n",
+-	       FREEBSD_REQUEST_PATH,
+-	       blk_get_uclass_name(desc->uclass_id), desc->devnum, part);
++	       FREEBSD_REQUEST_PATH, ifname, devnum, part);
+ 
+ out:
+ 	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++)
+@@ -544,9 +646,13 @@
+ 	for (part = 1; part <= MAX_SEARCH_PARTITIONS; part++) {
+ 		if (part_get_info(desc, part, &info))
+ 			continue;
++		bool shared = shared_emmc && desc->uclass_id == UCLASS_MMC;
++
+ 		ret = freebsd_apply_request(desc, part);
+ 		if (!ret)
+ 			return true;
++		if (shared && ret != -ENOENT && ret != -EINVAL)
++			return false;
+ 		if (ret == -EINVAL)
+ 			printf("Ignoring invalid %s on %s%d:%d\n",
+ 			       FREEBSD_REQUEST_PATH,
+@@ -802,6 +908,8 @@
+ 	ulong verify_addr;
+ 	bool found;
+ 	bool migrate;
++	bool shared = false;
++	int source_devnum = 0;
+ 	u32 candidate_layout_mib;
+ 	int ret = 0;
+ 
+@@ -812,6 +920,15 @@
+ 							       &update)) ||
+ 		(scsi_ready && freebsd_find_spi_update_uclass(UCLASS_SCSI,
+ 							       &update));
++	if (!found && shared_emmc_pins() && !shared_emmc_open()) {
++		found = freebsd_find_spi_update_uclass(UCLASS_MMC, &update);
++		if (!found)
++			return shared_spi_restore();
++		source_devnum = update.desc->devnum;
++		shared = true;
++		printf("Staged %zu bytes from eMMC ESP in RAM\n",
++		       update.image_size);
++	}
+ 	if (!found)
+ 		return 0;
+ 	storage = freebsd_firmware_storage();
+@@ -876,6 +993,21 @@
+ 		}
+ 		goto verify_update;
+ 	}
++	if (shared) {
++		if (migrate) {
++			puts("SPI layout migration requires an independent ESP\n");
++			goto out_verify;
++		}
++		ret = shared_spi_restore();
++		if (ret)
++			goto out_verify;
++		sha256_csum_wd(update.image, update.image_size, digest,
++			       CHUNKSZ_SHA256);
++		if (memcmp(update.digest, digest, sizeof(digest))) {
++			ret = -EIO;
++			goto out_verify;
++		}
++	}
+ 	if (run_command("sf probe", 0)) {
+ 		ret = -EIO;
+ 		goto out_verify;
+@@ -899,8 +1031,8 @@
+ 		}
+ 		goto verify_update;
+ 	}
+-	if (freebsd_remove_path(update.desc, update.part,
+-				 FREEBSD_SPI_REQUEST_PATH)) {
++	if (!shared && freebsd_remove_path(update.desc, update.part,
++					   FREEBSD_SPI_REQUEST_PATH)) {
+ 		printf("SPI update cancelled: request is not one-shot\n");
+ 		goto out_verify;
+ 	}
+@@ -921,6 +1053,21 @@
+ 		goto update_failed;
+ 	}
+ 
++	if (shared) {
++		struct blk_desc *source;
++
++		ret = shared_emmc_open();
++		if (ret)
++			goto out_verify;
++		source = blk_get_devnum_by_uclass_id(UCLASS_MMC, source_devnum);
++		ret = source ? freebsd_remove_path(source, update.part,
++						  FREEBSD_SPI_REQUEST_PATH) : -ENODEV;
++		if (ret)
++			goto out_verify;
++		ret = shared_spi_restore();
++		if (ret)
++			goto out_verify;
++	}
+ 	printf("SPI firmware read-back verification passed; resetting\n");
+ 	unmap_sysmem(verify);
+ 	free(update.image);
+@@ -932,6 +1079,12 @@
+ out_verify:
+ 	unmap_sysmem(verify);
+ out:
++	if (shared && shared_emmc) {
++		int restore_ret = shared_spi_restore();
++
++		if (!ret)
++			ret = restore_ret;
++	}
+ 	free(update.image);
+ 	return ret;
+ }
+@@ -1486,6 +1639,9 @@
+ 	if (config_entry) {
+ 		snprintf(command, sizeof(command), "freebsdboot boot %s %s",
+ 			 ifname, devpart);
++	} else if (!strcmp(ifname, "mmc") && shared_emmc_pins()) {
++		snprintf(command, sizeof(command), "freebsdboot legacy %s %s",
++			 ifname, devpart);
+ 	} else {
+ 		snprintf(command, sizeof(command),
+ 			 "setenv boot_entry_mode legacy-efi; "
+@@ -1610,6 +1766,9 @@
+ 	char bootpart[24];
+ 	int part;
+ 
++	if (!strcmp(ifname, "mmc") && shared_emmc_pins() &&
++	    shared_emmc_open())
++		return CMD_RET_FAILURE;
+ 	part = blk_get_device_part_str(ifname, devpart, &desc, &info, 0);
+ 	if (part <= 0 || freebsd_read_entry(desc, part, &entry)) {
+ 		printf("Boot entry on %s %s is no longer valid\n", ifname,
+@@ -1799,9 +1958,17 @@
+ 		freebsd_configure_watchdog();
+ 	}
+ 
++	if (shared_emmc_pins() && !shared_emmc_open()) {
++		if (freebsd_request_mmc(false)) {
++			freebsd_remove_request_uclass(UCLASS_MMC);
++			freebsd_configure_watchdog();
++		}
++	}
+ 	wanted = env_get("default_boot");
+ 	freebsd_scan_mmc(false, wanted, targets, sizeof(targets), &index,
+ 			 &default_index);
++	if (shared_emmc && shared_spi_restore())
++		return -EIO;
+ 	freebsd_scan_mmc(true, wanted, targets, sizeof(targets), &index,
+ 			 &default_index);
+ 
+@@ -1842,8 +2009,29 @@
+ static int do_freebsdboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 			  char *const argv[])
+ {
+-	if (argc == 4 && !strcmp(argv[1], "boot"))
+-		return freebsd_boot_entry(argv[2], argv[3]);
++	if (argc == 4 && !strcmp(argv[1], "boot")) {
++		int ret = freebsd_boot_entry(argv[2], argv[3]);
++
++		if (shared_emmc)
++			shared_spi_restore();
++		return ret;
++	}
++	if (argc == 4 && !strcmp(argv[1], "legacy") &&
++	    !strcmp(argv[2], "mmc") && shared_emmc_pins()) {
++		int ret = CMD_RET_FAILURE;
++
++		if (shared_emmc_open())
++			return ret;
++		if (!env_set("boot_entry_mode", "legacy-efi") &&
++		    !env_set("freebsd_iface", argv[2]) &&
++		    !env_set("freebsd_devpart", argv[3])) {
++			printf("RK3588-BOOT-TARGET %s%s MODE legacy-efi\n",
++			       argv[2], argv[3]);
++			ret = run_command("run boot_freebsd_target", 0);
++		}
++		shared_spi_restore();
++		return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++	}
+ 	if (argc == 2 && !strcmp(argv[1], "selftest"))
+ 		return freebsd_entry_selftest();
+ 	if (argc != 1)

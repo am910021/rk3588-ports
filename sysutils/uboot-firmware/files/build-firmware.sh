@@ -94,9 +94,9 @@ validate_build_inputs()
 		[ -z "${overlay}" ] || [ -d "${overlay}" ] ||
 		    fail "missing U-Boot source files: ${overlay}"
 	done
-	[ -z "${UBOOT_SOURCE_PATCH_DIR}" ] ||
-	    [ -d "${UBOOT_SOURCE_PATCH_DIR}" ] ||
-	    fail "missing U-Boot patch directory: ${UBOOT_SOURCE_PATCH_DIR}"
+	[ -z "${FIRMWARE_PATCH_DIR}" ] ||
+	    [ -d "${FIRMWARE_PATCH_DIR}" ] ||
+	    fail "missing U-Boot patch directory: ${FIRMWARE_PATCH_DIR}"
 
 	# Check every host tool and Python module before creating work directories.
 	for cmd in awk bison cp dd grep gmake git mktemp od pkg python3 sha256 \
@@ -164,7 +164,7 @@ prepare_workspace()
 # Output example: BUILD_SOURCE_DIR=<WORK>/source with a reproducible overlay commit
 prepare_build_source()
 {
-	if [ -n "${UBOOT_SOURCE_FILES_DIR}${UBOOT_VARIANT_FILES_DIR}${UBOOT_SOURCE_PATCH_DIR}" ]; then
+	if [ -n "${UBOOT_SOURCE_FILES_DIR}${UBOOT_VARIANT_FILES_DIR}${FIRMWARE_PATCH_DIR}" ]; then
 		# Clone the pinned source and overlay board-owned files without changing src/.
 		BUILD_SOURCE_DIR=${WORK}/source
 		git clone --quiet --shared --no-checkout "${UBOOT_SRC_DIR}" \
@@ -176,9 +176,10 @@ prepare_build_source()
 			(cd "${overlay}" && tar -cpf - .) |
 			    (cd "${BUILD_SOURCE_DIR}" && tar -xpf -)
 		done
-		if [ -n "${UBOOT_SOURCE_PATCH_DIR}" ]; then
-			for patch_file in "${UBOOT_SOURCE_PATCH_DIR}"/*.patch; do
-				[ -f "${patch_file}" ] || continue
+		if [ -n "${FIRMWARE_PATCH_DIR}" ]; then
+			for patch_file in "${FIRMWARE_PATCH_DIR}"/*.patch; do
+				[ -f "${patch_file}" ] || fail "missing U-Boot patches: ${FIRMWARE_PATCH_DIR}"
+				echo "Applying U-Boot patch: ${patch_file##*/}"
 				git -C "${BUILD_SOURCE_DIR}" apply "${patch_file}" ||
 				    fail "cannot apply U-Boot patch: ${patch_file}"
 			done

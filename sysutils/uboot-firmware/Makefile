@@ -23,6 +23,10 @@ COMMENT.mmc=	Rockchip RK3588 full MMC firmware images for installation
 DESCR.mmc=	${DESCR}
 UBOOT_BUILDER_ROOT?=	${.CURDIR:H:H:H:H}
 
+.if ${FLAVOR} == g98 || ${FLAVOR} == g98_v1 || ${FLAVOR} == g98_v2
+FIRMWARE_PATCH_DIR=	${FILESDIR}/g98
+.endif
+
 .for capacity in 16 32
 _BUNDLE_FILES=	idbloader.img u-boot.itb u-boot.bin u-boot.config \
 		uboot-control.dtb freebsd-runtime.dtb logo.bmp logo.img \
@@ -39,7 +43,7 @@ do-build:
 .for capacity in 16 32
 	${SETENV} -u MAKEFLAGS -u MFLAGS BOARD=${BOARD_NAME} FIRMWARE_MIB=${capacity} \
 	    BUILDER_ROOT="${UBOOT_BUILDER_ROOT}" UBOOT_VERSION=${DISTVERSION} \
-	    WORK_ROOT="${WRKDIR}/firmware-work" \
+	    WORK_ROOT="${WRKDIR}/firmware-work" FIRMWARE_PATCH_DIR="${FIRMWARE_PATCH_DIR}" \
 	    ${SH} "${FILESDIR}/build-firmware.sh" "${WRKDIR}/firmware/${capacity}m"
 .endfor
 
