@@ -38,9 +38,8 @@ do-build:
 .for capacity in 16 32
 	${SETENV} -u MAKEFLAGS -u MFLAGS BOARD=${BOARD_NAME} FIRMWARE_MIB=${capacity} \
 	    BUILDER_ROOT="${UBOOT_BUILDER_ROOT}" UBOOT_VERSION=${DISTVERSION} \
-	    WORK_ROOT="${WRKDIR}/firmware-work" WORK= \
-	    UBOOT_OUTPUT_DIR="${WRKDIR}/firmware/${capacity}m" \
-	    ${SH} "${UBOOT_BUILDER_ROOT}/build-u-boot.sh"
+	    WORK_ROOT="${WRKDIR}/firmware-work" \
+	    ${SH} "${FILESDIR}/build-firmware.sh" "${WRKDIR}/firmware/${capacity}m"
 .endfor
 
 do-install:
