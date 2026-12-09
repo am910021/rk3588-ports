@@ -41,7 +41,7 @@ help()
 	    "       ${0##*/} [-d /dev/ESP-provider] [-e esp-mount] upgrade show|clear" \
 	    "" \
 	    "-d /dev/provider  Select a GPT ESP explicitly (required if ambiguous)." \
-	    "-e esp-mount      Use an explicit mount point, including installer mounts." \
+	    "-e esp-mount      Use an already mounted GPT ESP, including in a chroot." \
 	    "Settings:" \
 	    "  default_boot          auto or mmcN:P, usbN:P, nvmeN:P, scsiN:P" \
 	    "  bootmenu_title        1-80 printable ASCII characters" \
@@ -352,16 +352,16 @@ check_esp()
 	[ "$(id -u)" -eq 0 ] || die "must be run as root"
 	PARTITIONS=$(partition_records) || die "cannot read GPT partition metadata"
 	LABELS=$(geom label status -s) || die "cannot read GEOM labels"
-	if [ "${ESP_EXPLICIT}" -eq 0 ]; then
-		ESP=$(mktemp -d /tmp/rk3588-uboot-esp.XXXXXX) || die "cannot create ESP mount point"
-		ESP_TEMPORARY=1
-	fi
-	[ -d "${ESP}" ] || die "ESP mount point not found: ${ESP}"
-	mounted_fs=$(mount -p | awk -v path="${ESP}" \
-	    '$2 == path { print $3; exit }')
-	case "${mounted_fs}" in
-	msdosfs)
-		mounted_device=$(mount -p | awk -v path="${ESP}" '$2 == path { print $1; exit }')
+	if [ "${ESP_EXPLICIT}" -eq 1 ]; then
+		[ -d "${ESP}" ] || die "ESP mount point not found: ${ESP}"
+		ESP=$(realpath "${ESP}") || die "cannot resolve ESP mount point"
+		mount_dev=$(stat -f '%d' "${ESP}") || die "cannot stat ESP mount point"
+		parent_dev=$(stat -f '%d' "${ESP}/..") || die "cannot stat ESP mount parent"
+		[ "${mount_dev}" != "${parent_dev}" ] || die "not an ESP mount point: ${ESP}"
+		# df resolves the path in this process, even when mount(8) shows the host path.
+		mounted_device=$(LC_ALL=C df -PT "${ESP}" |
+		    awk 'NR == 2 && $2 == "msdosfs" { print $1 }')
+		[ -n "${mounted_device}" ] || die "not an msdosfs ESP: ${ESP}"
 		mounted_device=$(validate_esp_device "${mounted_device}") ||
 		    die "mounted filesystem is not a GPT ESP: ${ESP}"
 		if [ -n "${ESP_DEVICE}" ]; then
@@ -369,17 +369,18 @@ check_esp()
 			[ "${selected_device}" = "${mounted_device}" ] || die "mounted ESP does not match -d"
 		fi
 		return
-		;;
-	'') ;;
-	*) die "not an msdosfs ESP: ${ESP}" ;;
-	esac
+	fi
 	if [ -n "${ESP_DEVICE}" ]; then
 		selected_device=${ESP_DEVICE}
 		ESP_DEVICE=$(validate_esp_device "${selected_device}") || die "not a GPT ESP: ${selected_device}"
 	else
+		[ "$(LC_ALL=C df -P / | awk 'NR == 2 { print $NF }')" = / ] ||
+		    die "cannot identify boot ESP from this root; specify -e esp-mount"
 		ESP_DEVICE=$(discover_esp) ||
 	    die "cannot identify boot ESP uniquely; specify -d /dev/ESP-provider"
 	fi
+	ESP=$(mktemp -d /tmp/rk3588-uboot-esp.XXXXXX) || die "cannot create ESP mount point"
+	ESP_TEMPORARY=1
 	# Reuse the selected ESP when it is mounted through a GEOM label.
 	if [ "${ESP_EXPLICIT}" -eq 0 ]; then
 		existing_esp=$(mount -p | while read -r source path fs rest; do
@@ -595,6 +596,23 @@ gptid/root-esp N/A diskid/DISK-ROOTp2'
 	geom() { printf '%s\n' "${LABELS}"; }
 	zpool() { printf '%s ONLINE\n' ${ROOT_PATHS}; }
 	id() { echo 0; }
+	stat()
+	{
+		case "$3" in
+		*/..) echo 1 ;;
+		*) echo "${TEST_ESP_DEV:-2}" ;;
+		esac
+	}
+	df()
+	{
+		echo 'Filesystem Type Blocks Used Available Capacity Mounted on'
+		case "$1" in
+		-PT) printf '%s msdosfs 64 1 63 1%% /mnt%s\n' \
+		    "${TEST_ESP_PROVIDER:-/dev/gptid/root-esp}" "$2" ;;
+		-P) printf '/dev/root 64 1 63 1%% %s\n' "${TEST_ROOT_MOUNT:-/}" ;;
+		*) return 1 ;;
+		esac
+	}
 	mount()
 	{
 		case "$1" in
@@ -644,7 +662,6 @@ gptid/root-esp N/A diskid/DISK-ROOTp2'
 		ESP=/tmp
 		ESP_EXPLICIT=1
 		ESP_DEVICE=/dev/gptid/root-esp
-		TEST_MOUNTED=1
 		check_esp
 	)
 	(
@@ -661,10 +678,28 @@ gptid/root-esp N/A diskid/DISK-ROOTp2'
 		ESP=/tmp
 		ESP_EXPLICIT=1
 		ESP_DEVICE=/dev/da1p2
-		TEST_MOUNTED=1
 		check_esp
 	) >/dev/null 2>&1; then
 		die "self-test: mismatched mounted ESP accepted"
+	fi
+	if (ESP=/tmp; ESP_EXPLICIT=1; TEST_ESP_DEV=1; check_esp) >/dev/null 2>&1; then
+		die "self-test: ESP subdirectory accepted"
+	fi
+	if (
+		ESP=/tmp
+		ESP_EXPLICIT=1
+		TEST_ESP_PROVIDER=/dev/da2p1
+		check_esp
+	) >/dev/null 2>&1; then
+		die "self-test: FAT filesystem outside a GPT ESP accepted"
+	fi
+	if (
+		ESP_EXPLICIT=0
+		TEST_ROOT_MOUNT=/mnt
+		trap finish EXIT
+		check_esp
+	) >/dev/null 2>&1; then
+		die "self-test: guessed boot ESP from an alternate root"
 	fi
 	echo "${0##*/}: ESP self-test passed"
 )
