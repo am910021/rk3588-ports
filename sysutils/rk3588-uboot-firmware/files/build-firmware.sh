@@ -3,13 +3,6 @@ set -eu
 
 PORT_FILES=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 : "${BUILDER_ROOT:?set BUILDER_ROOT to the RK3588 builder checkout}"
-BUILDER_LIBRARY=${BUILDER_LIBRARY:-${BUILDER_ROOT}/lib/builder-common.sh}
-[ -r "${BUILDER_LIBRARY}" ] || {
-	echo "${0##*/}: missing library: ${BUILDER_LIBRARY}" >&2
-	exit 1
-}
-. "${BUILDER_LIBRARY}"
-
 # fail MESSAGE
 # Input: error text in "$*"; no required global variables.
 # Input example: fail "BOARD is required"
@@ -159,7 +152,7 @@ prepare_workspace()
 
 # prepare_build_source
 # Input: clean UBOOT_SRC_DIR with optional board overlay and patch directory.
-# Input example: UBOOT_SOURCE_FILES_DIR=/root/freebsd-rk3588-builder/boards/g98/u-boot/source
+# Input example: UBOOT_SOURCE_FILES_DIR=<PORT_FILES>/boards/g98/u-boot/files
 # Output: sets BUILD_SOURCE_DIR/BUILD_SOURCE_COMMIT to the exact build tree.
 # Output example: BUILD_SOURCE_DIR=<WORK>/source with a reproducible overlay commit
 prepare_build_source()
@@ -240,7 +233,7 @@ build_u_boot()
 
 # build_freebsd_dtb
 # Input: FREEBSD_DTS, CROSS_COMPILE, BUILD_SOURCE_DIR, BUILD_DIR, WORK and OUT.
-# Input example: FREEBSD_DTS=<BOARD_DIR>/freebsd/rk3588-g98.dts
+# Input example: FREEBSD_DTS=<PORT_FILES>/boards/g98/dts/rk3588-g98-freebsd.dts
 # Output: preprocesses and compiles the FreeBSD runtime device tree.
 # Output example: <OUT>/freebsd-runtime.dtb
 build_freebsd_dtb()
@@ -349,8 +342,18 @@ write_checksums()
 # Output: a complete, checksummed MMC/SPI bundle for Ports staging.
 main()
 {
-	builder_load_configuration
+	. "${BUILDER_CONFIG:-${BUILDER_ROOT}/builder.conf}"
 	validate_invocation "$@"
+	board_config=${PORT_FILES}/boards/${BOARD}/firmware.conf
+	[ -r "${board_config}" ] || fail "missing firmware board profile: ${board_config}"
+	. "${board_config}"
+	JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+	UBOOT_SOURCE_FILES_DIR=${UBOOT_SOURCE_FILES_DIR:-}
+	UBOOT_VARIANT_FILES_DIR=${UBOOT_VARIANT_FILES_DIR:-}
+	UBOOT_LOGO_BMP=${UBOOT_LOGO_BMP:-${PORT_FILES}/boards/logo.bmp}
+	UBOOT_LOGO_CONFIG=${UBOOT_LOGO_CONFIG:-RK3588_FREEBSD_SHOW_LOGO}
+	board_identity=$(printf '%s' "${BOARD}" | LC_ALL=C tr '[:lower:]' '[:upper:]')
+	UBOOT_FIRMWARE_COMPAT=${UBOOT_FIRMWARE_COMPAT:-${board_identity}:SPI:${FIRMWARE_MIB}M}
 	configure_firmware_layout
 	validate_build_inputs
 	prepare_workspace "$1"
