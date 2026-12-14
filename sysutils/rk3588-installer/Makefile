@@ -1,6 +1,6 @@
 PORTNAME=	rk3588-installer
 DISTVERSION=	0.6.20
-PORTREVISION=	15
+PORTREVISION=	16
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -17,11 +17,11 @@ PKGNAMESUFFIX=	-${BOARD_NAME}
 RUN_DEPENDS=	rk3588-uboot-firmware-${BOARD_NAME}-mmc>=0:sysutils/rk3588-uboot-firmware@${FLAVOR}~mmc \
 		rk3588-uboot-tools>=0:sysutils/rk3588-uboot-tools
 .if ${FLAVOR} == nanopc_t6_lts
-LOADER_PROFILE=	nanopc-t6-lts
+BOARD_PROFILE=	nanopc-t6-lts
 RUN_DEPENDS+=	realtek-rge-kmod>=0:net/realtek-rge-kmod@generic \
 		rtlbt-firmware>=0:comms/rtlbt-firmware
 .else
-LOADER_PROFILE=	g98
+BOARD_PROFILE=	g98
 RUN_DEPENDS+=	realtek-rge-kmod-g98>=0:net/realtek-rge-kmod@g98 \
 		motorcomm-yt921x-kmod-g98>=0:net/motorcomm-yt921x-kmod@g98
 .endif
@@ -38,8 +38,9 @@ PLIST_FILES=	sbin/rk3588-install \
 		libexec/rk3588-installer-start \
 		share/rk3588-installer/rc.conf.base \
 		share/rk3588-installer/loader.conf.base
-.if defined(LOADER_PROFILE)
-PLIST_FILES+=	share/rk3588-installer/loader.conf.board
+.if defined(BOARD_PROFILE)
+PLIST_FILES+=	share/rk3588-installer/loader.conf.board \
+		share/rk3588-installer/install.conf.board
 .endif
 
 do-install:
@@ -54,9 +55,11 @@ do-install:
 	${MKDIR} ${STAGEDIR}${PREFIX}/share/rk3588-installer
 	${INSTALL_DATA} ${FILESDIR}/rc.conf.base ${FILESDIR}/loader.conf.base \
 	    ${STAGEDIR}${PREFIX}/share/rk3588-installer
-.if defined(LOADER_PROFILE)
-	${INSTALL_DATA} ${FILESDIR}/loader.conf.${LOADER_PROFILE} \
+.if defined(BOARD_PROFILE)
+	${INSTALL_DATA} ${FILESDIR}/loader.conf.${BOARD_PROFILE} \
 	    ${STAGEDIR}${PREFIX}/share/rk3588-installer/loader.conf.board
+	${INSTALL_DATA} ${FILESDIR}/install.conf.${BOARD_PROFILE} \
+	    ${STAGEDIR}${PREFIX}/share/rk3588-installer/install.conf.board
 .endif
 
 do-test:
