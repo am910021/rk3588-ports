@@ -156,12 +156,20 @@ env_offset=${legacy_env_offset}
 env_offset_redund=$((env_offset + 64 * 1024))
 env_size=$((0x10000))
 target_offset=$((legacy_env_offset - sector))
+logo_limit=${target_offset}
 if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
-    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+    [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
 	. "$(dirname -- "$0")/unified-layout.conf"
 	uboot_offset=${FIT_OFFSET}
 	env_offset=${ENV_OFFSET}
 	env_offset_redund=${ENV_OFFSET_REDUND}
+	if [ "${FIRMWARE_LAYOUT}" = unified-v3 ]; then
+		uboot_offset=$((0x200000))
+		target_offset=${FIT_OFFSET}
+		logo_offset=$((firmware_bytes - 4 * mib))
+		logo_limit=${legacy_env_offset}
+	fi
 	if [ "${FIRMWARE_LAYOUT}" = unified-preview ]; then
 		board_identity=${board_identity}-LAYOUT2
 	fi
@@ -190,7 +198,6 @@ target_prefix=RK3588-FW-TARGET-V1:
 compat_marker=${compat_prefix}${firmware_compat}
 if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
 	require_config_setting '# CONFIG_RK3588_FREEBSD_SPI_UPDATE is not set'
-	require_config_setting "CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR=0x$(printf '%x' "$((uboot_offset / sector))")"
 else
 	[ "$(marker_count "${binary}" "${compat_prefix}")" -eq 1 ] ||
 	    fail "u-boot.bin must contain exactly one compatibility marker"
@@ -232,9 +239,11 @@ spi_uboot_value=$(awk -F= '$1 == "CONFIG_SYS_SPI_U_BOOT_OFFS" { print $2; exit }
 [ -n "${spi_uboot_value}" ] || fail "u-boot.config lacks CONFIG_SYS_SPI_U_BOOT_OFFS"
 spi_uboot_offset=$((spi_uboot_value))
 if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
-    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+    [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
 	[ "${spi_uboot_offset}" -eq "${uboot_offset}" ] ||
 	    fail "SPI and MMC FIT offsets differ"
+	require_config_setting "CONFIG_SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR=0x$(printf '%x' "$((uboot_offset / sector))")"
 	require_part_fit idbloader.img "${idb_offset}" "${idb}" "${env_offset}"
 	non_ff=$(dd if="${spi}" bs="${sector}" skip="$((env_offset / sector))" \
 	    count="$(((uboot_offset - env_offset) / sector))" status=none |
@@ -248,9 +257,9 @@ spi_magic=$(dd if="${spi}" bs=1 skip="${spi_uboot_offset}" count=4 \
 
 require_part_fit idbloader.img "${idb_offset}" "${idb}" "${uboot_offset}"
 require_part_fit u-boot.itb "${uboot_offset}" "${uboot}" "${logo_offset}"
-require_part_fit 'MMC logo.img' "${logo_offset}" "${logo_raw}" "${target_offset}"
+require_part_fit 'MMC logo.img' "${logo_offset}" "${logo_raw}" "${logo_limit}"
 require_part_fit u-boot-rockchip-spi.bin 0 "${spi}" "${logo_offset}"
-require_part_fit 'SPI logo.img' "${logo_offset}" "${logo_raw}" "${target_offset}"
+require_part_fit 'SPI logo.img' "${logo_offset}" "${logo_raw}" "${logo_limit}"
 
 mmc_name=${board}-uboot-${size_mib}m-mmc.bin
 spi_name=${board}-uboot-${size_mib}m-spi.bin
@@ -298,22 +307,26 @@ Fill byte: 0xff
 Firmware compatibility: ${firmware_compat}
 MMC image: ${mmc_name}
   idbloader.img: LBA 0x40, ${idb_size} bytes
-  u-boot.itb: LBA 0x$(printf '%x' "$((uboot_offset / sector))"), ${uboot_size} bytes, limit 12 MiB
+  u-boot.itb: LBA 0x$(printf '%x' "$((uboot_offset / sector))"), ${uboot_size} bytes, end before 0x$(printf '%x' "${logo_offset}")
 SPI image: ${spi_name}
-  u-boot-rockchip-spi.bin: offset 0x0, ${spi_size} bytes, limit 12 MiB
+  u-boot-rockchip-spi.bin: offset 0x0, ${spi_size} bytes, end before 0x$(printf '%x' "${logo_offset}")
   SPL payload: 0x$(printf '%x' "${spi_uboot_offset}")
-logo.img: LBA 0x6000, ${logo_raw_size} bytes, limit ${target_offset} bytes
+logo.img: LBA 0x$(printf '%x' "$((logo_offset / sector))"), ${logo_raw_size} bytes, end before 0x$(printf '%x' "${logo_limit}")
 target marker: 0x$(printf '%x' "${target_offset}"), ${sector} bytes
 environment primary: 0x$(printf '%x' "${env_offset}"), ${env_size} bytes
 environment redundant: 0x$(printf '%x' "${env_offset_redund}"), ${env_size} bytes
 EOF
+if [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
+	printf '%s\n' 'Firmware metadata area: 0x180000-0x200000' >> "${out}/FIRMWARE-LAYOUT.txt"
+fi
 if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
 	cat >> "${out}/FIRMWARE-LAYOUT.txt" <<EOF
 Environment slots: 0x080000-0x100000 and 0x100000-0x180000
 Legacy environment reserve: 0x$(printf '%x' "${legacy_env_offset}")-0x$(printf '%x' "${firmware_bytes}")
 Layout preview: complete images only; firmware updater disabled
 EOF
-elif [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+elif [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
 	cat >> "${out}/FIRMWARE-LAYOUT.txt" <<EOF
 SPI updater: firmware-update-spi.bin, same layout and capacity only
 MMC updater: firmware-update-mmc.bin, same layout and capacity only

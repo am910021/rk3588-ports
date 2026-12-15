@@ -434,16 +434,20 @@ verify_firmware()
 	    index($0, prefix) == 1 { total++; value=substr($0, length(prefix) + 1) }
 	    END { if (total == 1) print value; else exit 1 }
 	') || die "firmware compatibility marker is missing or duplicated"
-	target=$(dd if="${image}" bs=512 skip=$((size / 512 - 1)) count=1 status=none |
+	board=${EXPECTED_COMPAT%%:*}
+	case "${board}" in
+	*-LAYOUT3) target_sector=$((0x180000 / 512)) ;;
+	*) target_sector=$((size / 512 - 1)) ;;
+	esac
+	target=$(dd if="${image}" bs=512 skip="${target_sector}" count=1 status=none |
 	    LC_ALL=C strings -a | awk -v prefix="${TARGET_PREFIX}" '
 	    index($0, prefix) == 1 { total++; value=substr($0, length(prefix) + 1) }
 	    END { if (total == 1) print value; else exit 1 }
 	') || die "firmware target marker is missing or duplicated"
-	board=${EXPECTED_COMPAT%%:*}
 	capacity=${EXPECTED_COMPAT##*:}
 	expected_target=${board}:${FIRMWARE_STORAGE}:${capacity}
 	case "${board}" in
-	*-LAYOUT2)
+	*-LAYOUT2|*-LAYOUT3)
 		[ "${candidate}" = "${EXPECTED_COMPAT}" ] ||
 		    die "unified-layout updates require the same board and capacity"
 		;;

@@ -45,8 +45,12 @@ configure_firmware_layout()
 	ENV_OFFSET=$((FIRMWARE_BYTES - 512 * 1024))
 	ENV_OFFSET_REDUND=$((ENV_OFFSET + 64 * 1024))
 	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
 		. "${PORT_FILES}/unified-layout.conf"
+		if [ "${FIRMWARE_LAYOUT}" = unified-v3 ]; then
+			FIT_OFFSET=$((0x200000))
+		fi
 	fi
 	ENV_OFFSET_HEX=$(printf '0x%x' "${ENV_OFFSET}")
 	ENV_OFFSET_REDUND_HEX=$(printf '0x%x' "${ENV_OFFSET_REDUND}")
@@ -216,11 +220,12 @@ build_u_boot()
 	    --set-val ENV_OFFSET "${ENV_OFFSET_HEX}" \
 	    --set-val ENV_OFFSET_REDUND "${ENV_OFFSET_REDUND_HEX}"
 	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
 		"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 		    --set-val SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR "$(printf '0x%x' "$((FIT_OFFSET / 512))")" \
 		    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")"
-		if [ "${FIRMWARE_LAYOUT}" = unified-update ]; then
+		if [ "${FIRMWARE_LAYOUT}" != unified-preview ]; then
 			"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 			    --enable RK3588_FREEBSD_SPI_UPDATE
 		else
@@ -390,8 +395,14 @@ main()
 	UBOOT_LOGO_CONFIG=${UBOOT_LOGO_CONFIG:-RK3588_FREEBSD_SHOW_LOGO}
 	board_identity=$(printf '%s' "${BOARD}" | LC_ALL=C tr '[:lower:]' '[:upper:]')
 	UBOOT_FIRMWARE_COMPAT=${UBOOT_FIRMWARE_COMPAT:-${board_identity}:SPI:${FIRMWARE_MIB}M}
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
-		UBOOT_FIRMWARE_COMPAT="${UBOOT_FIRMWARE_COMPAT%%:*}-LAYOUT2:${UBOOT_FIRMWARE_COMPAT#*:}"
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
+		if [ "${FIRMWARE_LAYOUT}" = unified-v3 ]; then
+			layout_id=LAYOUT3
+		else
+			layout_id=LAYOUT2
+		fi
+		UBOOT_FIRMWARE_COMPAT="${UBOOT_FIRMWARE_COMPAT%%:*}-${layout_id}:${UBOOT_FIRMWARE_COMPAT#*:}"
 	fi
 	configure_firmware_layout
 	validate_build_inputs

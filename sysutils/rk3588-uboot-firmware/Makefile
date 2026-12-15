@@ -22,6 +22,7 @@ SELF_DEPENDS=	mmc
 COMMENT.mmc=	Rockchip RK3588 full MMC firmware images for installation
 DESCR.mmc=	${DESCR}
 UBOOT_BUILDER_ROOT?=	${.CURDIR:H:H:H:H}
+FIRMWARE_LAYOUT?=	legacy
 
 .if ${FLAVOR} == g98 || ${FLAVOR} == g98_v1 || ${FLAVOR} == g98_v2
 FIRMWARE_PATCH_DIR=	${FILESDIR}/g98
@@ -43,6 +44,7 @@ do-build:
 .for capacity in 16 32
 	${SETENV} -u MAKEFLAGS -u MFLAGS BOARD=${BOARD_NAME} FIRMWARE_MIB=${capacity} \
 	    BUILDER_ROOT="${UBOOT_BUILDER_ROOT}" UBOOT_VERSION=${DISTVERSION} \
+	    FIRMWARE_LAYOUT="${FIRMWARE_LAYOUT}" \
 	    WORK_ROOT="${WRKDIR}/firmware-work" FIRMWARE_PATCH_DIR="${FIRMWARE_PATCH_DIR}" \
 	    ${SH} "${FILESDIR}/build-firmware.sh" "${WRKDIR}/firmware/${capacity}m"
 .endfor
