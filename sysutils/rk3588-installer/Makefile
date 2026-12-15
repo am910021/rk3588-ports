@@ -1,6 +1,6 @@
 PORTNAME=	rk3588-installer
 DISTVERSION=	0.6.20
-PORTREVISION=	16
+PORTREVISION=	17
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -39,7 +39,8 @@ PLIST_FILES=	sbin/rk3588-install \
 		share/rk3588-installer/rc.conf.base \
 		share/rk3588-installer/loader.conf.base
 .if defined(BOARD_PROFILE)
-PLIST_FILES+=	share/rk3588-installer/loader.conf.board \
+PLIST_FILES+=	share/rk3588-installer/rc.conf.board \
+		share/rk3588-installer/loader.conf.board \
 		share/rk3588-installer/install.conf.board
 .endif
 
@@ -56,6 +57,8 @@ do-install:
 	${INSTALL_DATA} ${FILESDIR}/rc.conf.base ${FILESDIR}/loader.conf.base \
 	    ${STAGEDIR}${PREFIX}/share/rk3588-installer
 .if defined(BOARD_PROFILE)
+	${INSTALL_DATA} ${FILESDIR}/rc.conf.${BOARD_PROFILE} \
+	    ${STAGEDIR}${PREFIX}/share/rk3588-installer/rc.conf.board
 	${INSTALL_DATA} ${FILESDIR}/loader.conf.${BOARD_PROFILE} \
 	    ${STAGEDIR}${PREFIX}/share/rk3588-installer/loader.conf.board
 	${INSTALL_DATA} ${FILESDIR}/install.conf.${BOARD_PROFILE} \
