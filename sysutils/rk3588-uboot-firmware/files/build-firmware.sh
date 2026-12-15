@@ -216,10 +216,15 @@ build_u_boot()
 	gmake -C "${BUILD_SOURCE_DIR}" O="${BUILD_DIR}" \
 	    CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
+	gmake -C "${BUILD_SOURCE_DIR}" O="${BUILD_DIR}" \
+	    CROSS_COMPILE="${CROSS_COMPILE}" scripts_dtc
+	build_freebsd_dtb
+
 	# Compile SPL, U-Boot and the Rockchip MMC/SPI firmware inputs.
 	gmake -C "${BUILD_SOURCE_DIR}" O="${BUILD_DIR}" \
 	    CROSS_COMPILE="${CROSS_COMPILE}" \
 	    BL31="${UBOOT_BL31}" ROCKCHIP_TPL="${UBOOT_ROCKCHIP_TPL}" \
+	    RK3588_OS_DTB="${OUT}/freebsd-runtime.dtb" \
 	    -j"${JOBS}"
 
 	# Fail before packaging if any required build artifact is absent.
@@ -359,7 +364,6 @@ main()
 	prepare_workspace "$1"
 	prepare_build_source
 	build_u_boot
-	build_freebsd_dtb
 	stage_build_artifacts
 	assemble_firmware_images
 	write_build_info

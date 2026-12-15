@@ -169,7 +169,7 @@ done
 for marker in "${binary_marker}" bootmenu_delay=3 logo_delay=0 \
     "logo_enable=${logo_value}" show_logo= freebsdboot /uboot-env.request \
     boot_freebsd_target= default_boot=auto rk_boot_storage \
-    rockchip,boot-storage; do
+    rockchip,boot-storage "Using built-in OS DTB"; do
 	require_marker "${binary}" "${marker}"
 done
 
