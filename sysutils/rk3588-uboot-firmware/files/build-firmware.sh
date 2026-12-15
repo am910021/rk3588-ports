@@ -44,6 +44,9 @@ configure_firmware_layout()
 	FIRMWARE_BYTES=$((FIRMWARE_MIB * 1024 * 1024))
 	ENV_OFFSET=$((FIRMWARE_BYTES - 512 * 1024))
 	ENV_OFFSET_REDUND=$((ENV_OFFSET + 64 * 1024))
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+		. "${PORT_FILES}/unified-layout.conf"
+	fi
 	ENV_OFFSET_HEX=$(printf '0x%x' "${ENV_OFFSET}")
 	ENV_OFFSET_REDUND_HEX=$(printf '0x%x' "${ENV_OFFSET_REDUND}")
 	LOGO_BMP=${LOGO_BMP:-${UBOOT_LOGO_BMP}}
@@ -129,9 +132,13 @@ validate_build_inputs()
 # Output: moves the temporary source and objects out of active work.
 cleanup()
 {
-	mkdir -p "${HOME}/ready-to-delete"
+	archive=${HOME}/ready-to-delete
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+		archive=${WORK_ROOT}/retired
+	fi
+	mkdir -p "${archive}"
 	mv "${WORK}" \
-	    "${HOME}/ready-to-delete/${WORK##*/}-$(date +%Y%m%d-%H%M%S)-$$"
+	    "${archive}/${WORK##*/}-$(date +%Y%m%d-%H%M%S)-$$"
 }
 
 # Input: destination directory "$1" and configured WORK_ROOT.
@@ -207,6 +214,12 @@ build_u_boot()
 	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 	    --set-val ENV_OFFSET "${ENV_OFFSET_HEX}" \
 	    --set-val ENV_OFFSET_REDUND "${ENV_OFFSET_REDUND_HEX}"
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+		"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
+		    --set-val SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR "$(printf '0x%x' "$((FIT_OFFSET / 512))")" \
+		    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")" \
+		    --disable RK3588_FREEBSD_SPI_UPDATE
+	fi
 	[ -z "${UBOOT_FIRMWARE_COMPAT}" ] ||
 	    "${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 	    --set-str RK3588_FREEBSD_SPI_COMPAT "${UBOOT_FIRMWARE_COMPAT}" \
@@ -313,11 +326,17 @@ Logo enabled: ${UBOOT_LOGO_ENABLE}
 FreeBSD DTS: ${FREEBSD_DTS}
 Firmware MMC image: ${BOARD}-uboot-${FIRMWARE_MIB}m-mmc.bin
 Firmware SPI image: ${BOARD}-uboot-${FIRMWARE_MIB}m-spi.bin
+Firmware size: ${FIRMWARE_MIB} MiB
+EOF
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+		echo 'Layout preview: complete images only; firmware updater disabled' >> "${OUT}/BUILD-INFO.txt"
+	else
+		cat >> "${OUT}/BUILD-INFO.txt" <<'EOF'
 Firmware update MMC image: firmware-update-mmc.bin
 Firmware update SPI image: firmware-update-spi.bin
 Firmware update request: uboot-spi-update.request
-Firmware size: ${FIRMWARE_MIB} MiB
 EOF
+	fi
 }
 
 # write_checksums
@@ -330,13 +349,16 @@ write_checksums()
 	# Hash from inside OUT so checksum entries remain relative and portable.
 	(
 		cd "${OUT}"
+		set --
+		if [ "${FIRMWARE_LAYOUT:-}" != unified-preview ]; then
+			set -- firmware-update-mmc.bin firmware-update-spi.bin uboot-spi-update.request
+		fi
 		sha256 idbloader.img u-boot.itb u-boot.bin u-boot.config \
 		    uboot-control.dtb freebsd-runtime.dtb \
 		    logo.bmp logo.img \
 		    "${BOARD}-uboot-${FIRMWARE_MIB}m-mmc.bin" \
 		    "${BOARD}-uboot-${FIRMWARE_MIB}m-spi.bin" \
-		    firmware-update-mmc.bin firmware-update-spi.bin \
-		    uboot-spi-update.request \
+		    "$@" \
 		    ${SPI_FIRMWARE_FILE} \
 		    FIRMWARE-LAYOUT.txt BUILD-INFO.txt > SHA256SUMS
 	)
