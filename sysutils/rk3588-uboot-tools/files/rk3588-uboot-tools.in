@@ -411,6 +411,14 @@ load_firmware_identity()
 	FIRMWARE_STORAGE=$(ofwdump -P freebsd,uboot-firmware-storage -S /chosen 2>/dev/null || true)
 	[ -n "${EXPECTED_COMPAT}" ] ||
 	    die "current U-Boot does not support EFI-staged firmware updates"
+	if [ -z "${FIRMWARE_STORAGE}" ]; then
+		# Older U-Boot can run out of space while adding /chosen properties.
+		case "$(ofwdump -P rockchip,boot-storage -R /chosen 2>/dev/null |
+		    od -An -tx1 | tr -d ' \n')" in
+		00000001|00000002) FIRMWARE_STORAGE=MMC ;;
+		00000009) FIRMWARE_STORAGE=SPI ;;
+		esac
+	fi
 	case "${EXPECTED_COMPAT}" in *[!A-Za-z0-9:._-]*) die "invalid running firmware marker" ;; esac
 	case "${UPDATE_SIZE}" in ''|*[!0-9]*) die "invalid running firmware size" ;; esac
 	[ "${UPDATE_SIZE}" -gt 0 ] || die "invalid running firmware size"
@@ -434,6 +442,13 @@ verify_firmware()
 	board=${EXPECTED_COMPAT%%:*}
 	capacity=${EXPECTED_COMPAT##*:}
 	expected_target=${board}:${FIRMWARE_STORAGE}:${capacity}
+	case "${board}" in
+	*-LAYOUT2)
+		[ "${FIRMWARE_STORAGE}" = SPI ] &&
+		    [ "${candidate}" = "${EXPECTED_COMPAT}" ] ||
+		    die "unified-layout updates require the same SPI board and capacity"
+		;;
+	esac
 	if [ "${candidate}" = "${EXPECTED_COMPAT}" ]; then
 		[ "${size}" -eq "${UPDATE_SIZE}" ] ||
 		    die "invalid image size ${size}; expected ${UPDATE_SIZE}"

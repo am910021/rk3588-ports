@@ -44,7 +44,8 @@ configure_firmware_layout()
 	FIRMWARE_BYTES=$((FIRMWARE_MIB * 1024 * 1024))
 	ENV_OFFSET=$((FIRMWARE_BYTES - 512 * 1024))
 	ENV_OFFSET_REDUND=$((ENV_OFFSET + 64 * 1024))
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
 		. "${PORT_FILES}/unified-layout.conf"
 	fi
 	ENV_OFFSET_HEX=$(printf '0x%x' "${ENV_OFFSET}")
@@ -214,11 +215,18 @@ build_u_boot()
 	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 	    --set-val ENV_OFFSET "${ENV_OFFSET_HEX}" \
 	    --set-val ENV_OFFSET_REDUND "${ENV_OFFSET_REDUND_HEX}"
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
+	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
 		"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 		    --set-val SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR "$(printf '0x%x' "$((FIT_OFFSET / 512))")" \
-		    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")" \
-		    --disable RK3588_FREEBSD_SPI_UPDATE
+		    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")"
+		if [ "${FIRMWARE_LAYOUT}" = unified-update ]; then
+			"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
+			    --enable RK3588_FREEBSD_SPI_UPDATE
+		else
+			"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
+			    --disable RK3588_FREEBSD_SPI_UPDATE
+		fi
 	fi
 	[ -z "${UBOOT_FIRMWARE_COMPAT}" ] ||
 	    "${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
@@ -330,6 +338,9 @@ Firmware size: ${FIRMWARE_MIB} MiB
 EOF
 	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
 		echo 'Layout preview: complete images only; firmware updater disabled' >> "${OUT}/BUILD-INFO.txt"
+	elif [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+		printf '%s\n' 'Firmware update SPI image: firmware-update-spi.bin' \
+		    'Firmware update request: uboot-spi-update.request' >> "${OUT}/BUILD-INFO.txt"
 	else
 		cat >> "${OUT}/BUILD-INFO.txt" <<'EOF'
 Firmware update MMC image: firmware-update-mmc.bin
@@ -350,9 +361,11 @@ write_checksums()
 	(
 		cd "${OUT}"
 		set --
-		if [ "${FIRMWARE_LAYOUT:-}" != unified-preview ]; then
-			set -- firmware-update-mmc.bin firmware-update-spi.bin uboot-spi-update.request
-		fi
+		case "${FIRMWARE_LAYOUT:-}" in
+		unified-preview) ;;
+		unified-update) set -- firmware-update-spi.bin uboot-spi-update.request ;;
+		*) set -- firmware-update-mmc.bin firmware-update-spi.bin uboot-spi-update.request ;;
+		esac
 		sha256 idbloader.img u-boot.itb u-boot.bin u-boot.config \
 		    uboot-control.dtb freebsd-runtime.dtb \
 		    logo.bmp logo.img \
@@ -381,6 +394,9 @@ main()
 	UBOOT_LOGO_CONFIG=${UBOOT_LOGO_CONFIG:-RK3588_FREEBSD_SHOW_LOGO}
 	board_identity=$(printf '%s' "${BOARD}" | LC_ALL=C tr '[:lower:]' '[:upper:]')
 	UBOOT_FIRMWARE_COMPAT=${UBOOT_FIRMWARE_COMPAT:-${board_identity}:SPI:${FIRMWARE_MIB}M}
+	if [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+		UBOOT_FIRMWARE_COMPAT="${UBOOT_FIRMWARE_COMPAT%%:*}-LAYOUT2:${UBOOT_FIRMWARE_COMPAT#*:}"
+	fi
 	configure_firmware_layout
 	validate_build_inputs
 	prepare_workspace "$1"

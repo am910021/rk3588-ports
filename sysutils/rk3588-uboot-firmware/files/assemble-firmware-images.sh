@@ -156,13 +156,15 @@ env_offset=${legacy_env_offset}
 env_offset_redund=$((env_offset + 64 * 1024))
 env_size=$((0x10000))
 target_offset=$((legacy_env_offset - sector))
-if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
+    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
 	. "$(dirname -- "$0")/unified-layout.conf"
 	uboot_offset=${FIT_OFFSET}
 	env_offset=${ENV_OFFSET}
 	env_offset_redund=${ENV_OFFSET_REDUND}
-	# The shipping updater must reject this build-only layout.
-	board_identity=${board_identity}-LAYOUT2
+	if [ "${FIRMWARE_LAYOUT}" = unified-preview ]; then
+		board_identity=${board_identity}-LAYOUT2
+	fi
 fi
 
 binary=${out}/u-boot.bin
@@ -229,7 +231,8 @@ spi_uboot_value=$(awk -F= '$1 == "CONFIG_SYS_SPI_U_BOOT_OFFS" { print $2; exit }
     "${config_file}")
 [ -n "${spi_uboot_value}" ] || fail "u-boot.config lacks CONFIG_SYS_SPI_U_BOOT_OFFS"
 spi_uboot_offset=$((spi_uboot_value))
-if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
+if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
+    [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
 	[ "${spi_uboot_offset}" -eq "${uboot_offset}" ] ||
 	    fail "SPI and MMC FIT offsets differ"
 	require_part_fit idbloader.img "${idb_offset}" "${idb}" "${env_offset}"
@@ -264,13 +267,17 @@ stamp_target "${mmc_firmware}" MMC
 stamp_target "${spi_firmware}" SPI
 
 if [ "${FIRMWARE_LAYOUT:-}" != unified-preview ]; then
-	mmc_update=${out}/firmware-update-mmc.bin
 	spi_update=${out}/firmware-update-spi.bin
-	dd if="${mmc_firmware}" of="${mmc_update}" bs=512 \
-	    count=$((env_offset / sector)) status=none
 	dd if="${spi_firmware}" of="${spi_update}" bs=512 \
-	    count=$((env_offset / sector)) status=none
-	for update in "${mmc_update}" "${spi_update}"; do
+	    count=$((legacy_env_offset / sector)) status=none
+	set -- "${spi_update}"
+	if [ "${FIRMWARE_LAYOUT:-}" != unified-update ]; then
+		mmc_update=${out}/firmware-update-mmc.bin
+		dd if="${mmc_firmware}" of="${mmc_update}" bs=512 \
+		    count=$((legacy_env_offset / sector)) status=none
+		set -- "$@" "${mmc_update}"
+	fi
+	for update do
 		[ "$(marker_count "${update}" "${compat_prefix}")" -eq 1 ] ||
 		    fail "${update##*/} must contain exactly one compatibility marker"
 		require_exact_nul_marker "${update}" "${compat_marker}"
@@ -309,6 +316,11 @@ if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
 Environment slots: 0x080000-0x100000 and 0x100000-0x180000
 Legacy environment reserve: 0x$(printf '%x' "${legacy_env_offset}")-0x$(printf '%x' "${firmware_bytes}")
 Layout preview: complete images only; firmware updater disabled
+EOF
+elif [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
+	cat >> "${out}/FIRMWARE-LAYOUT.txt" <<EOF
+SPI updater: firmware-update-spi.bin, same layout and capacity only
+Preserved environment slots: 0x080000-0x180000
 EOF
 else
 	cat >> "${out}/FIRMWARE-LAYOUT.txt" <<EOF
