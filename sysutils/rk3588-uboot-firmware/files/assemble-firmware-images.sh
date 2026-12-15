@@ -270,14 +270,10 @@ if [ "${FIRMWARE_LAYOUT:-}" != unified-preview ]; then
 	spi_update=${out}/firmware-update-spi.bin
 	dd if="${spi_firmware}" of="${spi_update}" bs=512 \
 	    count=$((legacy_env_offset / sector)) status=none
-	set -- "${spi_update}"
-	if [ "${FIRMWARE_LAYOUT:-}" != unified-update ]; then
-		mmc_update=${out}/firmware-update-mmc.bin
-		dd if="${mmc_firmware}" of="${mmc_update}" bs=512 \
-		    count=$((legacy_env_offset / sector)) status=none
-		set -- "$@" "${mmc_update}"
-	fi
-	for update do
+	mmc_update=${out}/firmware-update-mmc.bin
+	dd if="${mmc_firmware}" of="${mmc_update}" bs=512 \
+	    count=$((legacy_env_offset / sector)) status=none
+	for update in "${spi_update}" "${mmc_update}"; do
 		[ "$(marker_count "${update}" "${compat_prefix}")" -eq 1 ] ||
 		    fail "${update##*/} must contain exactly one compatibility marker"
 		require_exact_nul_marker "${update}" "${compat_marker}"
@@ -320,6 +316,7 @@ EOF
 elif [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
 	cat >> "${out}/FIRMWARE-LAYOUT.txt" <<EOF
 SPI updater: firmware-update-spi.bin, same layout and capacity only
+MMC updater: firmware-update-mmc.bin, same layout and capacity only
 Preserved environment slots: 0x080000-0x180000
 EOF
 else

@@ -338,9 +338,6 @@ Firmware size: ${FIRMWARE_MIB} MiB
 EOF
 	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
 		echo 'Layout preview: complete images only; firmware updater disabled' >> "${OUT}/BUILD-INFO.txt"
-	elif [ "${FIRMWARE_LAYOUT:-}" = unified-update ]; then
-		printf '%s\n' 'Firmware update SPI image: firmware-update-spi.bin' \
-		    'Firmware update request: uboot-spi-update.request' >> "${OUT}/BUILD-INFO.txt"
 	else
 		cat >> "${OUT}/BUILD-INFO.txt" <<'EOF'
 Firmware update MMC image: firmware-update-mmc.bin
@@ -363,7 +360,6 @@ write_checksums()
 		set --
 		case "${FIRMWARE_LAYOUT:-}" in
 		unified-preview) ;;
-		unified-update) set -- firmware-update-spi.bin uboot-spi-update.request ;;
 		*) set -- firmware-update-mmc.bin firmware-update-spi.bin uboot-spi-update.request ;;
 		esac
 		sha256 idbloader.img u-boot.itb u-boot.bin u-boot.config \

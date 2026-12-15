@@ -444,9 +444,8 @@ verify_firmware()
 	expected_target=${board}:${FIRMWARE_STORAGE}:${capacity}
 	case "${board}" in
 	*-LAYOUT2)
-		[ "${FIRMWARE_STORAGE}" = SPI ] &&
-		    [ "${candidate}" = "${EXPECTED_COMPAT}" ] ||
-		    die "unified-layout updates require the same SPI board and capacity"
+		[ "${candidate}" = "${EXPECTED_COMPAT}" ] ||
+		    die "unified-layout updates require the same board and capacity"
 		;;
 	esac
 	if [ "${candidate}" = "${EXPECTED_COMPAT}" ]; then
