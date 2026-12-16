@@ -1,6 +1,6 @@
 PORTNAME=	uboot-firmware
 DISTVERSION=	2026.10
-PORTREVISION=	3
+PORTREVISION=	4
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -22,7 +22,7 @@ SELF_DEPENDS=	mmc
 COMMENT.mmc=	Rockchip RK3588 full MMC firmware images for installation
 DESCR.mmc=	${DESCR}
 UBOOT_BUILDER_ROOT?=	${.CURDIR:H:H:H:H}
-FIRMWARE_LAYOUT?=	legacy
+FIRMWARE_LAYOUT?=	unified-v3
 
 .if ${FLAVOR} == g98 || ${FLAVOR} == g98_v1 || ${FLAVOR} == g98_v2
 FIRMWARE_PATCH_DIR=	${FILESDIR}/g98
