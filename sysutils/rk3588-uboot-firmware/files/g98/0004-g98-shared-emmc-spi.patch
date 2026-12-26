@@ -101,10 +101,10 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
 +	return restore_ret ? restore_ret : ret;
 +}
 +
- #define FREEBSD_LOADER_PATH	"/EFI/FreeBSD/loader.efi"
- #define FREEBSD_MENU_NAME_PATH	"/uboot-menu-name"
  #define FREEBSD_MENU_NAME_SIZE	32
-@@ -516,6 +605,9 @@
+ #define FREEBSD_ENTRY_PATH	"/uboot-boot-entry.conf"
+ #define FREEBSD_ENTRY_SIZE	1024
+@@ -512,6 +601,9 @@
  	struct freebsd_request request;
  	char *saved[FREEBSD_REQUEST_KEYS] = {};
  	bool changed[FREEBSD_REQUEST_KEYS] = {};
@@ -114,7 +114,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	const char *current;
  	int key;
  	int ret;
-@@ -550,7 +642,18 @@
+@@ -546,7 +638,18 @@
  	ret = 0;
  	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++) {
  		if (changed[key]) {
@@ -133,8 +133,8 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  			break;
  		}
  	}
-@@ -558,7 +661,7 @@
- 		goto restore;
+@@ -557,7 +660,7 @@
+ 	}
  
  	printf("Accepted %s from %s%d:%d\n", FREEBSD_REQUEST_PATH,
 -	       blk_get_uclass_name(desc->uclass_id), desc->devnum, part);
@@ -142,7 +142,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	goto out;
  
  restore:
-@@ -567,8 +670,7 @@
+@@ -566,8 +669,7 @@
  			env_set(freebsd_request_names[key], saved[key]);
  	}
  	printf("Keeping %s on %s%d:%d: environment update failed\n",
@@ -152,7 +152,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  
  out:
  	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++)
-@@ -585,9 +687,13 @@
+@@ -584,9 +686,13 @@
  	for (part = 1; part <= MAX_SEARCH_PARTITIONS; part++) {
  		if (part_get_info(desc, part, &info))
  			continue;
@@ -163,10 +163,10 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  			return true;
 +		if (shared && ret != -ENOENT && ret != -EINVAL)
 +			return false;
- 		if (ret == -EINVAL)
- 			printf("Ignoring invalid %s on %s%d:%d\n",
+ 		if (ret == -EINVAL) {
+ 			printf("Rejecting invalid %s on %s%d:%d\n",
  			       FREEBSD_REQUEST_PATH,
-@@ -844,6 +950,7 @@
+@@ -846,6 +952,7 @@
  	ulong verify_addr;
  	bool found;
  	bool migrate;
@@ -174,7 +174,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	u32 candidate_layout_mib;
  	int ret = 0;
  
-@@ -854,6 +961,14 @@
+@@ -856,6 +963,14 @@
  							       &update)) ||
  		(scsi_ready && freebsd_find_spi_update_uclass(UCLASS_SCSI,
  							       &update));
@@ -189,7 +189,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	if (!found)
  		return 0;
  	storage = freebsd_firmware_storage();
-@@ -929,6 +1044,26 @@
+@@ -931,6 +1046,26 @@
  		}
  		goto verify_update;
  	}
@@ -216,7 +216,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	if (run_command("sf probe", 0)) {
  		ret = -EIO;
  		goto out_verify;
-@@ -963,7 +1098,7 @@
+@@ -965,7 +1100,7 @@
  			       RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START,
  			       env_digest, CHUNKSZ_SHA256);
  	}
@@ -225,7 +225,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  				 FREEBSD_SPI_REQUEST_PATH)) {
  		printf("SPI update cancelled: request is not one-shot\n");
  		goto out_verify;
-@@ -1015,6 +1150,12 @@
+@@ -1017,6 +1152,12 @@
  out_verify:
  	unmap_sysmem(verify);
  out:
@@ -238,17 +238,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	free(update.image);
  	return ret;
  }
-@@ -1573,6 +1714,9 @@
- 	if (config_entry) {
- 		snprintf(command, sizeof(command), "freebsdboot boot %s %s",
- 			 ifname, devpart);
-+	} else if (!strcmp(ifname, "mmc") && shared_emmc_pins()) {
-+		snprintf(command, sizeof(command), "freebsdboot legacy %s %s",
-+			 ifname, devpart);
- 	} else {
- 		snprintf(command, sizeof(command),
- 			 "setenv boot_entry_mode legacy-efi; "
-@@ -1697,6 +1841,9 @@
+@@ -1642,6 +1783,9 @@
  	char bootpart[24];
  	int part;
  
@@ -256,9 +246,9 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
 +	    shared_emmc_open())
 +		return CMD_RET_FAILURE;
  	part = blk_get_device_part_str(ifname, devpart, &desc, &info, 0);
- 	if (part <= 0 || freebsd_read_entry(desc, part, &entry)) {
- 		printf("Boot entry on %s %s is no longer valid\n", ifname,
-@@ -1886,9 +2033,17 @@
+ 	if (part <= 0 || !(info.bootable & PART_EFI_SYSTEM_PARTITION) ||
+ 	    freebsd_read_entry(desc, part, &entry)) {
+@@ -1815,9 +1959,17 @@
  		freebsd_configure_watchdog();
  	}
  
@@ -276,7 +266,7 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
  	freebsd_scan_mmc(true, wanted, targets, sizeof(targets), &index,
  			 &default_index);
  
-@@ -1929,8 +2084,29 @@
+@@ -1858,8 +2010,13 @@
  static int do_freebsdboot(struct cmd_tbl *cmdtp, int flag, int argc,
  			  char *const argv[])
  {
@@ -288,22 +278,6 @@ diff --git a/cmd/rk3588_boot_menu.c b/cmd/rk3588_boot_menu.c
 +		if (shared_emmc)
 +			shared_spi_restore();
 +		return ret;
-+	}
-+	if (argc == 4 && !strcmp(argv[1], "legacy") &&
-+	    !strcmp(argv[2], "mmc") && shared_emmc_pins()) {
-+		int ret = CMD_RET_FAILURE;
-+
-+		if (shared_emmc_open())
-+			return ret;
-+		if (!env_set("boot_entry_mode", "legacy-efi") &&
-+		    !env_set("freebsd_iface", argv[2]) &&
-+		    !env_set("freebsd_devpart", argv[3])) {
-+			printf("RK3588-BOOT-TARGET %s%s MODE legacy-efi\n",
-+			       argv[2], argv[3]);
-+			ret = run_command("run boot_freebsd_target", 0);
-+		}
-+		shared_spi_restore();
-+		return ret ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
 +	}
  	if (argc == 2 && !strcmp(argv[1], "selftest"))
  		return freebsd_entry_selftest();

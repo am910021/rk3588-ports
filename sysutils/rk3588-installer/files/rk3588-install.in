@@ -1486,8 +1486,6 @@ configure_target()
 	mkdir -p "${BSDINSTALL_CHROOT}/boot/efi/dtb"
 	cp -p "${PAYLOAD}/freebsd.dtb" \
 	    "${BSDINSTALL_CHROOT}/boot/efi/dtb/os.dtb"
-	cp -p "${BSDINSTALL_CHROOT}/boot/efi/dtb/os.dtb" \
-	    "${BSDINSTALL_CHROOT}/boot/efi/dtb/freebsd.dtb"
 	[ -x /usr/local/sbin/pkg ] ||
 	    die "live image is missing the prebuilt pkg package"
 

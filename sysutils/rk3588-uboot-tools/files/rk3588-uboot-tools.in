@@ -508,26 +508,28 @@ stage_firmware()
 	    "Reboot to update ${FIRMWARE_STORAGE}; do not remove power during the U-Boot update."
 )
 
+print_request()
+{
+	[ "${have_default}" -eq 0 ] ||
+	    printf 'default_boot=%s\n' "${default_value}"
+	[ "${have_title}" -eq 0 ] ||
+	    printf 'bootmenu_title=%s\n' "${title_value}"
+	[ "${have_delay}" -eq 0 ] ||
+	    printf 'bootmenu_delay=%s\n' "${delay_value}"
+	[ "${have_logo_delay}" -eq 0 ] ||
+	    printf 'logo_delay=%s\n' "${logo_delay_value}"
+	[ "${have_watchdog_enable}" -eq 0 ] ||
+	    printf 'uboot_watchdog_enable=%s\n' "${watchdog_enable_value}"
+	[ "${have_watchdog_timeout}" -eq 0 ] ||
+	    printf 'uboot_watchdog_timeout=%s\n' "${watchdog_timeout_value}"
+}
+
 write_request()
 (
 	request=${ESP}/${REQUEST_NAME}
-	# Keep ESP requests readable by older U-Boot versions.
 	temporary=$(mktemp "${request}.XXXXXX") || die "cannot create request"
 	trap 'rm -f "${temporary}"' EXIT HUP INT TERM
-	{
-		[ "${have_default}" -eq 0 ] ||
-		    printf 'freebsd_default_boot=%s\n' "${default_value}"
-		[ "${have_title}" -eq 0 ] ||
-		    printf 'bootmenu_title=%s\n' "${title_value}"
-		[ "${have_delay}" -eq 0 ] ||
-		    printf 'bootmenu_delay=%s\n' "${delay_value}"
-		[ "${have_logo_delay}" -eq 0 ] ||
-		    printf 'logo_delay=%s\n' "${logo_delay_value}"
-		[ "${have_watchdog_enable}" -eq 0 ] ||
-		    printf 'freebsd_watchdog_enable=%s\n' "${watchdog_enable_value}"
-		[ "${have_watchdog_timeout}" -eq 0 ] ||
-		    printf 'freebsd_watchdog_timeout=%s\n' "${watchdog_timeout_value}"
-	} >"${temporary}"
+	print_request >"${temporary}"
 	chmod 600 "${temporary}"
 	mv -f "${temporary}" "${request}"
 	trap - EXIT HUP INT TERM
@@ -567,7 +569,7 @@ show_now()
 	    die "current U-Boot did not publish its target; reboot with the updated firmware"
 	mode=$(ofwdump -P freebsd,boot-entry-mode -S /chosen 2>/dev/null || true)
 	case "${mode}" in
-	config|legacy-efi) echo "Current U-Boot target: ${selected} (${mode})" ;;
+	config) echo "Current U-Boot target: ${selected} (${mode})" ;;
 	'') echo "Current U-Boot target: ${selected}" ;;
 	*) die "current U-Boot published an invalid boot-entry mode" ;;
 	esac
@@ -725,6 +727,13 @@ gptid/root-esp N/A diskid/DISK-ROOTp2'
 self_test()
 {
 	self_test_esp
+	have_title=0 have_delay=0 have_logo_delay=0
+	have_default=1 default_value=nvme0:2
+	have_watchdog_enable=1 watchdog_enable_value=1
+	have_watchdog_timeout=1 watchdog_timeout_value=60
+	[ "$(print_request)" = "default_boot=nvme0:2
+uboot_watchdog_enable=1
+uboot_watchdog_timeout=60" ] || die "self-test: unexpected ESP request keys"
 	EXPECTED_COMPAT=G98:SPI:16M
 	UPDATE_SIZE=16252928
 	FIRMWARE_STORAGE=SPI
@@ -847,9 +856,7 @@ show)
 	next)
 		check_esp
 		if [ -f "${ESP}/${REQUEST_NAME}" ]; then
-			sed -e 's/^freebsd_default_boot=/default_boot=/' \
-			    -e 's/^freebsd_watchdog_/uboot_watchdog_/' \
-			    "${ESP}/${REQUEST_NAME}"
+			cat "${ESP}/${REQUEST_NAME}"
 		else
 			echo "No pending U-Boot request."
 		fi
@@ -879,7 +886,7 @@ set)
 		*) die "expected name=value: ${assignment}" ;;
 		esac
 		case "${name}" in
-		default_boot|freebsd_default_boot)
+		default_boot)
 			[ "${have_default}" -eq 0 ] || die "duplicate ${name}"
 			valid_target "${value}" || die "invalid boot target: ${value}"
 			have_default=1
@@ -903,13 +910,13 @@ set)
 			have_logo_delay=1
 			logo_delay_value=${value}
 			;;
-		uboot_watchdog_enable|freebsd_watchdog_enable)
+		uboot_watchdog_enable)
 			[ "${have_watchdog_enable}" -eq 0 ] || die "duplicate ${name}"
 			case "${value}" in 0|1) ;; *) die "invalid watchdog state: ${value}" ;; esac
 			have_watchdog_enable=1
 			watchdog_enable_value=${value}
 			;;
-		uboot_watchdog_timeout|freebsd_watchdog_timeout)
+		uboot_watchdog_timeout)
 			[ "${have_watchdog_timeout}" -eq 0 ] || die "duplicate ${name}"
 			valid_watchdog_timeout "${value}" || die "invalid watchdog timeout: ${value}"
 			have_watchdog_timeout=1
