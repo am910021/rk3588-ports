@@ -1,0 +1,25 @@
+--- a/cmd/rk3588_boot_menu.c
++++ b/cmd/rk3588_boot_menu.c
+@@ -72,7 +72,7 @@
+ static int shared_emmc_open(void)
+ {
+ 	ofnode node = ofnode_path("/mmc@fe2e0000");
+-	struct udevice *spi;
++	struct udevice *spi, *blk;
+ 	struct mmc *mmc;
+ 	struct blk_desc *desc;
+ 	u8 probe[512] __aligned(ARCH_DMA_MINALIGN);
+@@ -94,10 +94,11 @@
+ 		ret = shared_emmc ? device_probe(shared_emmc) : -ENODEV;
+ 	if (!ret) {
+ 		mmc = mmc_get_mmc_dev(shared_emmc);
+-		ret = mmc ? mmc_init(mmc) : -ENODEV;
++		/* Probe partitions now so the first write cannot re-enter FAT. */
++		ret = mmc ? mmc_get_blk(shared_emmc, &blk) : -ENODEV;
+ 		if (!ret) {
+ 			mmc->quirks |= MMC_QUIRK_RESET_DATA_ON_FIRST_WRITE;
+-			desc = mmc_get_blk_desc(mmc);
++			desc = dev_get_uclass_plat(blk);
+ 			if (!desc || desc->blksz != sizeof(probe)) {
+ 				ret = -EIO;
+ 			} else {

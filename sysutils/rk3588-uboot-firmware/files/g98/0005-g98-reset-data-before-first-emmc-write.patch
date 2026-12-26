@@ -1,0 +1,38 @@
+--- a/cmd/rk3588_boot_menu.c
++++ b/cmd/rk3588_boot_menu.c
+@@ -96,6 +96,7 @@
+ 		mmc = mmc_get_mmc_dev(shared_emmc);
+ 		ret = mmc ? mmc_init(mmc) : -ENODEV;
+ 		if (!ret) {
++			mmc->quirks |= MMC_QUIRK_RESET_DATA_ON_FIRST_WRITE;
+ 			desc = mmc_get_blk_desc(mmc);
+ 			if (!desc || desc->blksz != sizeof(probe)) {
+ 				ret = -EIO;
+--- a/include/mmc.h
++++ b/include/mmc.h
+@@ -347,6 +347,7 @@
+ #define MMC_QUIRK_RETRY_SEND_CID	BIT(0)
+ #define MMC_QUIRK_RETRY_SET_BLOCKLEN	BIT(1)
+ #define MMC_QUIRK_RETRY_APP_CMD	BIT(2)
++#define MMC_QUIRK_RESET_DATA_ON_FIRST_WRITE	BIT(3)
+
+ enum mmc_voltage {
+ 	MMC_SIGNAL_VOLTAGE_000 = 0,
+--- a/drivers/mmc/sdhci.c
++++ b/drivers/mmc/sdhci.c
+@@ -244,6 +244,15 @@
+ 		}
+ 		time++;
+ 		udelay(1000);
++	}
++
++	/* G98 shared SFC pins: the first write can report data CRC/end-bit. */
++	if (data && data->flags == MMC_DATA_WRITE &&
++	    (mmc->quirks & MMC_QUIRK_RESET_DATA_ON_FIRST_WRITE)) {
++		sdhci_reset(host, SDHCI_RESET_DATA);
++		if (sdhci_readb(host, SDHCI_SOFTWARE_RESET) & SDHCI_RESET_DATA)
++			return -ETIMEDOUT;
++		mmc->quirks &= ~MMC_QUIRK_RESET_DATA_ON_FIRST_WRITE;
+ 	}
+
+ 	sdhci_writel(host, SDHCI_INT_ALL_MASK, SDHCI_INT_STATUS);
