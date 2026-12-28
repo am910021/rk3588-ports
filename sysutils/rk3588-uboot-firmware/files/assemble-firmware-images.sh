@@ -285,7 +285,7 @@ target marker: 0x$(printf '%x' "${target_offset}"), ${sector} bytes
 environment primary: 0x$(printf '%x' "${env_offset}"), ${env_size} bytes
 environment redundant: 0x$(printf '%x' "${env_offset_redund}"), ${env_size} bytes
 Firmware metadata area: 0x180000-0x200000
-SPI updater: firmware-update-spi.bin, same layout and capacity only
+SPI updater: firmware-update-spi.bin, same Layout 3 capacity or 16 to 32 MiB on capable SPI firmware and flash
 MMC updater: firmware-update-mmc.bin, same layout and capacity only
 Preserved environment slots: 0x080000-0x180000
 EOF

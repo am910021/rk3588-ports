@@ -207,9 +207,11 @@ build_u_boot()
 	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 	    --set-val ENV_OFFSET "${ENV_OFFSET_HEX}" \
 	    --set-val ENV_OFFSET_REDUND "${ENV_OFFSET_REDUND_HEX}"
+	# A 31.5 MiB update must coexist with the live device and filesystem heap.
 	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 	    --set-val SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR "$(printf '0x%x' "$((FIT_OFFSET / 512))")" \
 	    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")" \
+	    --set-val SYS_MALLOC_LEN 0x4000000 \
 	    --enable RK3588_FREEBSD_SPI_UPDATE \
 	    --set-str RK3588_FREEBSD_SPI_COMPAT "${UBOOT_FIRMWARE_COMPAT}" \
 	    --set-val RK3588_FREEBSD_SPI_LAYOUT_MIB "${FIRMWARE_MIB}"

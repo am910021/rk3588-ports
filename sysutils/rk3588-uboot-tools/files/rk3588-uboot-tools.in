@@ -57,7 +57,8 @@ help()
 	    "ESP commands prefer the current EFI loader ESP; fstab is never used." \
 	    "Automatic mounts use a private temporary directory and are unmounted on exit." \
 	    "entry     Show, rename or atomically install a boot entry." \
-	    "upgrade  Verify and stage a Layout 3 update for this board, medium and capacity."
+	    "upgrade  Verify and stage a Layout 3 update for this board and medium." \
+	    "         SPI 16 to 32 MiB requires a capable running firmware and flash."
 }
 
 usage()
@@ -409,6 +410,7 @@ load_firmware_identity()
 	EXPECTED_COMPAT=$(ofwdump -P freebsd,uboot-firmware-compat -S /chosen 2>/dev/null || true)
 	UPDATE_SIZE=$(ofwdump -P freebsd,uboot-firmware-size -S /chosen 2>/dev/null || true)
 	FIRMWARE_STORAGE=$(ofwdump -P freebsd,uboot-firmware-storage -S /chosen 2>/dev/null || true)
+	SPI_EXPAND=$(ofwdump -P freebsd,uboot-spi-expand -S /chosen 2>/dev/null || true)
 	[ -n "${EXPECTED_COMPAT}" ] ||
 	    die "current U-Boot does not support EFI-staged firmware updates"
 	case "${FIRMWARE_STORAGE}" in MMC|SPI) ;; *) die "invalid running firmware storage" ;; esac
@@ -428,13 +430,23 @@ verify_firmware()
 	"${board}:SPI:16M:16252928"|"${board}:SPI:32M:33030144") ;;
 	*) die "invalid running firmware identity or capacity" ;;
 	esac
-	[ "${size}" = "${UPDATE_SIZE}" ] || die "invalid image size ${size}; expected ${UPDATE_SIZE}"
+	wanted=${EXPECTED_COMPAT}
+	if [ "${size}" != "${UPDATE_SIZE}" ]; then
+		case "${FIRMWARE_STORAGE}:${UPDATE_SIZE}:${size}" in
+		SPI:16252928:33030144)
+			[ "${SPI_EXPAND:-0}" = 1 ] ||
+			    die "SPI expansion requires a compatible 16 MiB U-Boot and at least 32 MiB of flash"
+			wanted=${board}:SPI:32M
+			;;
+		*) die "invalid image size ${size}; expected ${UPDATE_SIZE}" ;;
+		esac
+	fi
 	candidate=$(LC_ALL=C strings -a "${image}" | awk -v prefix="${COMPAT_PREFIX}" '
 	    index($0, prefix) == 1 { total++; value=substr($0, length(prefix) + 1) }
 	    END { if (total == 1) print value; else exit 1 }
 	') || die "firmware compatibility marker is missing or duplicated"
-	[ "${candidate}" = "${EXPECTED_COMPAT}" ] || die "firmware compatibility marker mismatch"
-	target=${board}:${FIRMWARE_STORAGE}:${EXPECTED_COMPAT##*:}
+	[ "${candidate}" = "${wanted}" ] || die "firmware compatibility marker mismatch"
+	target=${board}:${FIRMWARE_STORAGE}:${wanted##*:}
 	expected=${TARGET_PREFIX}${target}
 	printf '%s\0' "${expected}" | cmp -s -n "$((${#expected} + 1))" - "${image}" 0 1572864 ||
 	    die "firmware target does not match ${target}"
@@ -730,6 +742,23 @@ uboot_watchdog_timeout=60" ] || die "self-test: unexpected ESP request keys"
 	FIRMWARE_STORAGE=SPI
 	if (verify_firmware "${test_image}") >/dev/null 2>&1; then
 		die "self-test: MMC target accepted for SPI"
+	fi
+	truncate -s 33030144 "${test_image}"
+	printf '%s\0' "${COMPAT_PREFIX}G98-V2-LAYOUT3:SPI:32M" |
+	    dd of="${test_image}" conv=notrunc status=none
+	printf '%s\0' "${TARGET_PREFIX}G98-V2-LAYOUT3:SPI:32M" |
+	    dd of="${test_image}" bs=1 seek=$((0x180000)) conv=notrunc status=none
+	SPI_EXPAND=0
+	if (verify_firmware "${test_image}") >/dev/null 2>&1; then
+		die "self-test: unsupported SPI expansion accepted"
+	fi
+	SPI_EXPAND=1
+	verify_firmware "${test_image}" | grep -q '^target=G98-V2-LAYOUT3:SPI:32M$'
+	FIRMWARE_STORAGE=MMC
+	printf '%s\0' "${TARGET_PREFIX}G98-V2-LAYOUT3:MMC:32M" |
+	    dd of="${test_image}" bs=1 seek=$((0x180000)) conv=notrunc status=none
+	if (verify_firmware "${test_image}") >/dev/null 2>&1; then
+		die "self-test: MMC expansion accepted"
 	fi
 	valid_target auto
 	valid_target usb0:2
