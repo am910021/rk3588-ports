@@ -33,7 +33,7 @@ validate_invocation()
 # Input: global FIRMWARE_MIB, BOARD, UBOOT_VERSION, WORK_ROOT and logo settings.
 # Input example: FIRMWARE_MIB=16 BOARD=nanopc-t6-lts
 # Output: calculates firmware offsets and initializes output/work globals.
-# Output example: ENV_OFFSET_HEX=0xf80000
+# Output example: ENV_OFFSET_HEX=0x80000
 configure_firmware_layout()
 {
 	case "${FIRMWARE_MIB}" in
@@ -42,16 +42,7 @@ configure_firmware_layout()
 	esac
 
 	FIRMWARE_BYTES=$((FIRMWARE_MIB * 1024 * 1024))
-	ENV_OFFSET=$((FIRMWARE_BYTES - 512 * 1024))
-	ENV_OFFSET_REDUND=$((ENV_OFFSET + 64 * 1024))
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
-		. "${PORT_FILES}/unified-layout.conf"
-		if [ "${FIRMWARE_LAYOUT}" = unified-v3 ]; then
-			FIT_OFFSET=$((0x200000))
-		fi
-	fi
+	. "${PORT_FILES}/unified-layout.conf"
 	ENV_OFFSET_HEX=$(printf '0x%x' "${ENV_OFFSET}")
 	ENV_OFFSET_REDUND_HEX=$(printf '0x%x' "${ENV_OFFSET_REDUND}")
 	LOGO_BMP=${LOGO_BMP:-${UBOOT_LOGO_BMP}}
@@ -138,9 +129,6 @@ validate_build_inputs()
 cleanup()
 {
 	archive=${HOME}/ready-to-delete
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
-		archive=${WORK_ROOT}/retired
-	fi
 	mkdir -p "${archive}"
 	mv "${WORK}" \
 	    "${archive}/${WORK##*/}-$(date +%Y%m%d-%H%M%S)-$$"
@@ -219,22 +207,10 @@ build_u_boot()
 	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
 	    --set-val ENV_OFFSET "${ENV_OFFSET_HEX}" \
 	    --set-val ENV_OFFSET_REDUND "${ENV_OFFSET_REDUND_HEX}"
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
-		"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
-		    --set-val SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR "$(printf '0x%x' "$((FIT_OFFSET / 512))")" \
-		    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")"
-		if [ "${FIRMWARE_LAYOUT}" != unified-preview ]; then
-			"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
-			    --enable RK3588_FREEBSD_SPI_UPDATE
-		else
-			"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
-			    --disable RK3588_FREEBSD_SPI_UPDATE
-		fi
-	fi
-	[ -z "${UBOOT_FIRMWARE_COMPAT}" ] ||
-	    "${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
+	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
+	    --set-val SYS_MMCSD_RAW_MODE_U_BOOT_SECTOR "$(printf '0x%x' "$((FIT_OFFSET / 512))")" \
+	    --set-val SYS_SPI_U_BOOT_OFFS "$(printf '0x%x' "${FIT_OFFSET}")" \
+	    --enable RK3588_FREEBSD_SPI_UPDATE \
 	    --set-str RK3588_FREEBSD_SPI_COMPAT "${UBOOT_FIRMWARE_COMPAT}" \
 	    --set-val RK3588_FREEBSD_SPI_LAYOUT_MIB "${FIRMWARE_MIB}"
 	"${BUILD_SOURCE_DIR}/scripts/config" --file "${BUILD_DIR}/.config" \
@@ -285,7 +261,7 @@ build_freebsd_dtb()
 
 # stage_build_artifacts
 # Input: BUILD_DIR, LOGO_BMP and OUT paths.
-# Input example: OUT=/work/tmp/g98-uboot-2026.10-16m.abcd
+# Input example: OUT=/work/tmp/g98-v1-uboot-2026.10-16m.abcd
 # Output: copies raw U-Boot, configs, DTBs, logo and SPI image into OUT.
 # Output example: <OUT>/u-boot.bin and <OUT>/u-boot-rockchip-spi.bin
 stage_build_artifacts()
@@ -303,9 +279,9 @@ stage_build_artifacts()
 
 # assemble_firmware_images
 # Input: staged artifacts plus firmware size, board, marker and compatibility globals.
-# Input example: BOARD=g98 FIRMWARE_MIB=16 UBOOT_FIRMWARE_COMPAT=G98:SPI:16M
+# Input example: BOARD=g98-v1 FIRMWARE_MIB=16
 # Output: validates layout and writes complete MMC/SPI images and update payloads.
-# Output example: <OUT>/g98-uboot-16m-mmc.bin and firmware-update-spi.bin
+# Output example: <OUT>/g98-v1-uboot-16m-mmc.bin and firmware-update-spi.bin
 assemble_firmware_images()
 {
 	sh "${PORT_FILES}/assemble-firmware-images.sh" \
@@ -340,16 +316,10 @@ FreeBSD DTS: ${FREEBSD_DTS}
 Firmware MMC image: ${BOARD}-uboot-${FIRMWARE_MIB}m-mmc.bin
 Firmware SPI image: ${BOARD}-uboot-${FIRMWARE_MIB}m-spi.bin
 Firmware size: ${FIRMWARE_MIB} MiB
-EOF
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-preview ]; then
-		echo 'Layout preview: complete images only; firmware updater disabled' >> "${OUT}/BUILD-INFO.txt"
-	else
-		cat >> "${OUT}/BUILD-INFO.txt" <<'EOF'
 Firmware update MMC image: firmware-update-mmc.bin
 Firmware update SPI image: firmware-update-spi.bin
 Firmware update request: uboot-spi-update.request
 EOF
-	fi
 }
 
 # write_checksums
@@ -362,11 +332,7 @@ write_checksums()
 	# Hash from inside OUT so checksum entries remain relative and portable.
 	(
 		cd "${OUT}"
-		set --
-		case "${FIRMWARE_LAYOUT:-}" in
-		unified-preview) ;;
-		*) set -- firmware-update-mmc.bin firmware-update-spi.bin uboot-spi-update.request ;;
-		esac
+		set -- firmware-update-mmc.bin firmware-update-spi.bin uboot-spi-update.request
 		sha256 idbloader.img u-boot.itb u-boot.bin u-boot.config \
 		    uboot-control.dtb freebsd-runtime.dtb \
 		    logo.bmp logo.img \
@@ -385,6 +351,8 @@ main()
 {
 	. "${BUILDER_CONFIG:-${BUILDER_ROOT}/builder.conf}"
 	validate_invocation "$@"
+	[ "${FIRMWARE_LAYOUT:-unified-v3}" = unified-v3 ] || fail "only Layout 3 is supported"
+	case "${BOARD}" in g98-v1|g98-v2|nanopc-t6-lts) ;; *) fail "unsupported firmware board: ${BOARD}" ;; esac
 	board_config=${PORT_FILES}/boards/${BOARD}/firmware.conf
 	[ -r "${board_config}" ] || fail "missing firmware board profile: ${board_config}"
 	. "${board_config}"
@@ -394,16 +362,7 @@ main()
 	UBOOT_LOGO_BMP=${UBOOT_LOGO_BMP:-${PORT_FILES}/boards/logo.bmp}
 	UBOOT_LOGO_CONFIG=${UBOOT_LOGO_CONFIG:-RK3588_FREEBSD_SHOW_LOGO}
 	board_identity=$(printf '%s' "${BOARD}" | LC_ALL=C tr '[:lower:]' '[:upper:]')
-	UBOOT_FIRMWARE_COMPAT=${UBOOT_FIRMWARE_COMPAT:-${board_identity}:SPI:${FIRMWARE_MIB}M}
-	if [ "${FIRMWARE_LAYOUT:-}" = unified-update ] ||
-	    [ "${FIRMWARE_LAYOUT:-}" = unified-v3 ]; then
-		if [ "${FIRMWARE_LAYOUT}" = unified-v3 ]; then
-			layout_id=LAYOUT3
-		else
-			layout_id=LAYOUT2
-		fi
-		UBOOT_FIRMWARE_COMPAT="${UBOOT_FIRMWARE_COMPAT%%:*}-${layout_id}:${UBOOT_FIRMWARE_COMPAT#*:}"
-	fi
+	UBOOT_FIRMWARE_COMPAT=${board_identity}-LAYOUT3:SPI:${FIRMWARE_MIB}M
 	configure_firmware_layout
 	validate_build_inputs
 	prepare_workspace "$1"

@@ -1126,6 +1126,22 @@ check_capacity()
 	done
 }
 
+# Check the selected image before confirmation and before partition_target.
+verify_mmc_payload()
+{
+	case "${FIRMWARE_BOARD:-}" in
+	G98-V1|G98-V2|NANOPC-T6-LTS) ;;
+	*) die "missing or unsupported firmware board" ;;
+	esac
+	expected="RK3588-FW-TARGET-V1:${FIRMWARE_BOARD}-LAYOUT3:MMC:${FIRMWARE_MIB}M"
+	printf '%s\0' "${expected}" | cmp -s -n "$((${#expected} + 1))" - "${firmware_file}" 0 1572864 ||
+	    die "firmware does not match the installer board, MMC medium, capacity or Layout 3"
+	IFS= read -r firmware_sha < "${firmware_file%/*}/sha256" ||
+	    die "cannot read checksum for ${firmware_file}"
+	[ "$(sha256 -q "${firmware_file}")" = "${firmware_sha}" ] ||
+	    die "SHA-256 mismatch: ${firmware_file}"
+}
+
 preflight_install()
 {
 	for required_file in freebsd.dtb rc.conf.base loader.conf.base; do
@@ -1151,14 +1167,7 @@ preflight_install()
 		[ -f "${firmware_file}" ] || die "missing ${firmware_file}"
 		[ "$(stat -f %z "${firmware_file}")" -eq "${FIRMWARE_UPDATE_BYTES}" ] ||
 		    die "${firmware_file} has an unexpected size"
-		if [ -d "${PAYLOAD}/firmware" ]; then
-			[ -r "${firmware_file%/*}/sha256" ] ||
-			    die "missing checksum for ${firmware_file}"
-			IFS= read -r firmware_sha < "${firmware_file%/*}/sha256" ||
-			    die "cannot read checksum for ${firmware_file}"
-			[ "$(sha256 -q "${firmware_file}")" = "${firmware_sha}" ] ||
-			    die "SHA-256 mismatch: ${firmware_file}"
-		fi
+		verify_mmc_payload
 	fi
 	[ -n "${netinstall_url:-}" ] || bsdinstall checksum
 }

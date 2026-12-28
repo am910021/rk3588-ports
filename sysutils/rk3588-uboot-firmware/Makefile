@@ -1,12 +1,12 @@
 PORTNAME=	uboot-firmware
 DISTVERSION=	2026.10
-PORTREVISION=	5
+PORTREVISION=	6
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
 COMMENT=	Rockchip RK3588 U-Boot firmware images
 
-FLAVORS=	nanopc_t6_lts g98 g98_v1 g98_v2
+FLAVORS=	nanopc_t6_lts g98_v1 g98_v2
 FLAVOR?=	${FLAVORS:[1]}
 BOARD_NAME=	${FLAVOR:S/_/-/g}
 PKGNAMEPREFIX=	rk3588-
@@ -24,7 +24,7 @@ DESCR.mmc=	${DESCR}
 UBOOT_BUILDER_ROOT?=	${.CURDIR:H:H:H:H}
 FIRMWARE_LAYOUT?=	unified-v3
 
-.if ${FLAVOR} == g98 || ${FLAVOR} == g98_v1 || ${FLAVOR} == g98_v2
+.if ${FLAVOR} == g98_v1 || ${FLAVOR} == g98_v2
 FIRMWARE_PATCH_DIR=	${FILESDIR}/g98
 .endif
 

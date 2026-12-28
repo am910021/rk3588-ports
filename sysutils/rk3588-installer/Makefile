@@ -1,6 +1,6 @@
 PORTNAME=	rk3588-installer
 DISTVERSION=	0.6.21
-PORTREVISION=	3
+PORTREVISION=	4
 CATEGORIES=	sysutils
 
 MAINTAINER=	am910021@gmail.com
@@ -9,13 +9,13 @@ COMMENT=	FreeBSD installer for RK3588 U-Boot systems
 LICENSE=	BSD2CLAUSE
 
 DISTFILES=
-FLAVORS=	generic nanopc_t6_lts g98 g98_v1 g98_v2
+FLAVORS=	generic nanopc_t6_lts g98_v1 g98_v2
 FLAVOR?=	${FLAVORS:[1]}
 .if ${FLAVOR} != generic
 BOARD_NAME=	${FLAVOR:S/_/-/g}
 PKGNAMESUFFIX=	-${BOARD_NAME}
-RUN_DEPENDS=	rk3588-uboot-firmware-${BOARD_NAME}-mmc>=2026.10_5:sysutils/rk3588-uboot-firmware@${FLAVOR}~mmc \
-		rk3588-uboot-tools>=0.5.3_7:sysutils/rk3588-uboot-tools
+RUN_DEPENDS=	rk3588-uboot-firmware-${BOARD_NAME}-mmc>=2026.10_6:sysutils/rk3588-uboot-firmware@${FLAVOR}~mmc \
+		rk3588-uboot-tools>=0.5.3_8:sysutils/rk3588-uboot-tools
 .if ${FLAVOR} == nanopc_t6_lts
 BOARD_PROFILE=	nanopc-t6-lts
 RUN_DEPENDS+=	realtek-rge-kmod>=0:net/realtek-rge-kmod@generic \
